@@ -46,6 +46,18 @@ gRPC management interface.
 
 ## Routing hotspot clients through the tunnel
 
+Two facts about rule priorities on this device make reconciliation necessary every cycle:
+
+- **netd renumbers its rules** on every network registration. A rule added once at the right
+  priority silently ends up *behind* netd's cellular rule later, which is exactly how client
+  traffic once started bypassing the tunnel. The panel therefore re-reads `ip rule` every
+  2 s and moves its rule if it no longer sits directly above netd's LAN rule.
+- **Android's generic `from all lookup main`** sits in front of the daemon's own
+  `not fwmark … lookup <tunnel table>` rule, so the router's own traffic would never use
+  the tunnel. While the tunnel is up the panel adds a copy of that rule in front of
+  `lookup main`, plus `to 192.168.100.0/24 lookup main` ahead of it — without the second
+  rule the router would send packets *to* hotspot clients (DNS replies) into the tunnel.
+
 Android's `netd` pins hotspot clients (`192.168.100.0/24`) to a cellular routing table
 with a priority that **changes** on every network registration. The panel therefore:
 

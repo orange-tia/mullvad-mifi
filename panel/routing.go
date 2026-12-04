@@ -46,38 +46,141 @@ func tunIface() string {
 	return ""
 }
 
-// clientRulePrio returns netd's priority for the LAN minus one.
-func clientRulePrio() int {
-	prio := 80
+type ipRule struct {
+	prio int
+	text string
+}
+
+func parseRules() []ipRule {
+	var out []ipRule
 	for _, ln := range strings.Split(shOK("ip", "rule", "show"), "\n") {
-		ln = strings.TrimSpace(ln)
-		if strings.Contains(ln, "from "+lanSubnet) && !strings.Contains(ln, routeTable) {
-			// priorities print as "96:" — strip the trailing colon before Atoi
-			if p, err := strconv.Atoi(strings.TrimSuffix(strings.Fields(ln)[0], ":")); err == nil && p-1 > 0 {
-				prio = p - 1
+		f := strings.Fields(strings.TrimSpace(ln))
+		if len(f) < 2 {
+			continue
+		}
+		p, err := strconv.Atoi(strings.TrimSuffix(f[0], ":"))
+		if err != nil {
+			continue
+		}
+		out = append(out, ipRule{p, strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(ln), f[0]))})
+	}
+	return out
+}
+
+// Rule priorities on this device (lowest number wins):
+//
+//	77: from all lookup main                              <- Android netd
+//	78: not fwmark 0x6d6f6c65 lookup <tunnel table>       <- mullvad-daemon
+//	79: from 192.168.100.0/24 lookup 60                   <- netd, RENUMBERS on every registration
+//	80: from 192.168.100.0/24 lookup 1051                 <- this panel
+//
+// netd's priorities change without notice, so every rule we own is re-checked each
+// cycle and moved if it no longer sits where it must.
+
+const (
+	tunnelMark  = "0x6d6f6c65"
+	tunnelTable = "1836018789"
+)
+
+// prioOf returns the priority of the first rule whose text contains needle, or -1.
+func prioOf(rules []ipRule, needle string) int {
+	for _, r := range rules {
+		if strings.Contains(r.text, needle) {
+			return r.prio
+		}
+	}
+	return -1
+}
+
+// clientRulePrio returns the slot one above netd's LAN rule (netd's rule must stay BELOW ours).
+func clientRulePrio(rules []ipRule) int {
+	for _, r := range rules {
+		if strings.Contains(r.text, "from "+lanSubnet) && !strings.Contains(r.text, "lookup "+routeTable) {
+			if r.prio-1 > 0 {
+				return r.prio - 1
 			}
 		}
 	}
-	return prio
+	return 80
 }
 
-func rulePresent() bool {
-	return strings.Contains(shOK("ip", "rule", "show"), "lookup "+routeTable)
-}
-
-func addClientRule() {
-	if !rulePresent() {
-		shOK("ip", "rule", "add", "from", lanSubnet, "lookup", routeTable, "priority", strconv.Itoa(clientRulePrio()))
+// ensureClientRule keeps "from LAN lookup 1051" directly above netd's own LAN rule.
+func ensureClientRule() {
+	rules := parseRules()
+	mine := prioOf(rules, "lookup "+routeTable)
+	want := clientRulePrio(rules)
+	if mine == want {
+		return
 	}
+	if mine >= 0 {
+		shOK("ip", "rule", "del", "priority", strconv.Itoa(mine))
+	}
+	shOK("ip", "rule", "add", "from", lanSubnet, "lookup", routeTable, "priority", strconv.Itoa(want))
 	shOK("ip", "route", "replace", lanSubnet, "dev", lanIface(), "table", routeTable)
 	shOK("ip", "route", "replace", "blackhole", "default", "table", routeTable, "metric", "2000")
 }
 
 func delClientRule() {
-	for i := 0; i < 5 && rulePresent(); i++ {
-		shOK("ip", "rule", "del", "from", lanSubnet, "lookup", routeTable)
+	if p := prioOf(parseRules(), "lookup "+routeTable); p >= 0 {
+		shOK("ip", "rule", "del", "priority", strconv.Itoa(p))
 	}
 	shOK("ip", "route", "flush", "table", routeTable)
+}
+
+// ensureHostRule puts the daemon's own tunnel rule in front of Android's generic
+// "lookup main", so the router's traffic uses the tunnel table like it does on desktop
+// Linux. Sockets carrying the tunnel fwmark (the WireGuard UDP socket) stay on main.
+var (
+	hostRulePrio = -1 // priority of the rule we added (the daemon has its own copy)
+	lanRulePrio  = -1 // "to LAN lookup main" — keeps replies to hotspot clients off the tunnel
+)
+
+func delHostRule() {
+	if lanRulePrio >= 0 {
+		shOK("ip", "rule", "del", "priority", strconv.Itoa(lanRulePrio))
+		lanRulePrio = -1
+	}
+	if hostRulePrio >= 0 {
+		shOK("ip", "rule", "del", "priority", strconv.Itoa(hostRulePrio))
+		hostRulePrio = -1
+	}
+}
+
+func ensureHostRule() {
+	needle := "fwmark " + tunnelMark + " lookup " + tunnelTable
+	rules := parseRules()
+	mainPrio := prioOf(rules, "from all lookup main")
+	hostPrio := hostRulePrio
+	if hostPrio >= 0 && prioOf(rules, needle) != hostPrio {
+		hostPrio = -1 // ours vanished (daemon reset the rules)
+	}
+	if mainPrio < 1 {
+		return
+	}
+	want := mainPrio - 1
+	if want < 1 {
+		return
+	}
+	if hostPrio == want {
+		return
+	}
+	if hostPrio >= 0 {
+		shOK("ip", "rule", "del", "priority", strconv.Itoa(hostPrio))
+		hostRulePrio = -1
+	}
+	shOK("ip", "rule", "add", "priority", strconv.Itoa(want), "not", "from", "all", "fwmark", tunnelMark, "lookup", tunnelTable)
+	hostRulePrio = want
+	// The daemon's table only knows "default via tunX"; without this the router would
+	// send packets TO hotspot clients (DNS replies, panel responses) into the tunnel.
+	if want-1 >= 1 && lanRulePrio != want-1 {
+		delLan := lanRulePrio
+		lanRulePrio = -1
+		if delLan >= 0 {
+			shOK("ip", "rule", "del", "priority", strconv.Itoa(delLan))
+		}
+		shOK("ip", "rule", "add", "priority", strconv.Itoa(want-1), "to", lanSubnet, "lookup", "main")
+		lanRulePrio = want - 1
+	}
 }
 
 func addTunRules(tun string) {
@@ -137,6 +240,7 @@ func syncRouting() {
 			delTunRules(curTun)
 			curTun = ""
 		}
+		delHostRule()
 		delClientRule()
 		return
 	}
@@ -144,8 +248,12 @@ func syncRouting() {
 		delTunRules(curTun)
 		curTun = ""
 	}
-	addClientRule()
+	if tun == "" {
+		delHostRule() // the daemon flushes its table on disconnect; our copy must not linger
+	}
+	ensureClientRule()
 	if tun != "" {
+		ensureHostRule()
 		addTunRules(tun)
 		curTun = tun
 	}
