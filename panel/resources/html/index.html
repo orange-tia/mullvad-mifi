@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#141414">
+<title>MiFi VPN</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<div id="app">
+
+  <!-- HOME -->
+  <section class="view" id="view-home">
+    <header class="top"><h1>VPN</h1><button class="iconbtn" id="reconnect" title="Reconnect" aria-label="Reconnect">⟳</button></header>
+    <div class="hero">
+      <button id="power" class="power" aria-label="Connect">
+        <svg viewBox="0 0 24 24" class="power-icon"><path d="M12 3v9" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/><path d="M6.3 6.3a8 8 0 1 0 11.4 0" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>
+      </button>
+      <div id="state" class="state">Checking…</div>
+      <div id="sub" class="sub"></div>
+    </div>
+    <div class="cards">
+      <button class="card" data-go="location">
+        <span class="k">Location</span><span class="v" id="loc">—</span><span class="chev">›</span>
+      </button>
+      <div class="card stat"><span class="k">Exit IP</span><span class="v mono" id="exitip">—</span></div>
+      <div class="card stat"><span class="k">Server</span><span class="v mono small" id="endpoint">—</span></div>
+    </div>
+  </section>
+
+  <!-- LOCATION -->
+  <section class="view" id="view-location" hidden>
+    <header class="top"><h1>Select location</h1></header>
+    <div class="search"><input id="q" type="search" placeholder="Search country or city" autocomplete="off"></div>
+    <div id="crumbs" class="crumbs"></div>
+    <div id="list" class="list"></div>
+  </section>
+
+  <!-- SETTINGS -->
+  <section class="view" id="view-settings" hidden>
+    <header class="top"><h1>Settings</h1></header>
+
+    <h2>Tunnel</h2>
+    <label class="row"><div><b>Lockdown firewall</b><small>Block all internet if the VPN drops. No leaks.</small></div><input type="checkbox" id="lockdown" class="sw"></label>
+    <label class="row"><div><b>Auto-connect</b><small>Connect automatically on boot and after drops.</small></div><input type="checkbox" id="autoconnect" class="sw"></label>
+    <h2>Advanced</h2>
+    <div id="optErr" class="err" hidden></div>
+    <label class="row"><div><b>DAITA</b><small>Defense against AI-guided traffic analysis. Slower, fewer servers.</small></div><input type="checkbox" class="sw" data-opt="daita"></label>
+    <div class="row optrow"><div><b>Quantum-resistant encryption</b><small>Post-quantum key exchange with the server.</small></div>
+      <select data-opt="quantum"><option value="on">On</option><option value="off">Off</option><option value="auto">Auto</option></select></div>
+    <div class="row optrow"><div><b>Multihop</b><small>Route through two servers: enter in one country, exit in another.</small></div>
+      <select data-opt="multihop"><option value="off">Off</option><option value="on">On</option><option value="auto">Auto</option></select></div>
+    <div class="row optrow" id="entryRow" hidden><div><b>Entry country</b><small>Where the multihop chain starts.</small></div>
+      <select id="entrySel"><option value="">Automatic</option></select></div>
+    <div class="row optrow"><div><b>Obfuscation</b><small>Disguise VPN traffic as something else. Only if connections are blocked.</small></div>
+      <select data-opt="obfuscation">
+        <option value="auto">Automatic</option><option value="off">Off</option><option value="wireguard_port">WireGuard port</option>
+        <option value="udp2tcp">UDP over TCP</option><option value="shadowsocks">Shadowsocks</option>
+      </select></div>
+    <div class="row optrow"><div><b>WireGuard MTU</b><small>Leave on automatic unless you know why.</small></div>
+      <select data-opt="mtu"><option value="0">Automatic</option><option value="1280">1280</option><option value="1380">1380</option><option value="1420">1420</option></select></div>
+    <label class="row"><div><b>IPv6</b><small>Enable IPv6 inside the tunnel.</small></div><input type="checkbox" class="sw" data-opt="ipv6"></label>
+
+    <label class="row"><div><b>Protect WiFi clients</b><small>Send phones and laptops on the hotspot through the tunnel.</small></div><input type="checkbox" id="clients" class="sw"></label>
+
+    <h2>Account</h2>
+    <div class="row acct" id="acctBox">
+      <div><b id="acctNum">Not logged in</b><small id="acctExp"></small></div>
+      <button class="btn ghost sm" id="acctOut" hidden>Log out</button>
+    </div>
+    <form id="acctForm" class="stack">
+      <input id="acctNumIn" inputmode="numeric" pattern="[0-9 ]{8,25}" placeholder="Mullvad account number">
+      <button class="btn primary" type="submit">Log in</button>
+    </form>
+
+    <h2>Panel</h2>
+    <form id="pwForm" class="stack">
+      <input id="pwUser" placeholder="Username" autocomplete="username">
+      <input id="pwCur" type="password" placeholder="Current password" autocomplete="current-password">
+      <input id="pwNew" type="password" placeholder="New password (4+ chars)" autocomplete="new-password">
+      <button class="btn ghost" type="submit">Change password</button>
+    </form>
+    <button class="btn danger" id="panelOut">Sign out of panel</button>
+
+    <h2>About</h2>
+    <div class="card stat"><span class="k">Panel</span><span class="v mono small" id="ver">—</span></div>
+    <div class="card stat"><span class="k">Daemon</span><span class="v mono small" id="dae">—</span></div>
+  </section>
+</div>
+
+<nav class="tabs">
+  <button data-view="home" class="on"><span>⏻</span>Home</button>
+  <button data-view="location"><span>◎</span>Location</button>
+  <button data-view="settings"><span>⚙</span>Settings</button>
+</nav>
+
+<div id="toast" class="toast" hidden></div>
+<script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#141414">
+<title>VPN Panel — Sign in</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body class="login-body">
+<main class="login-card">
+  <svg class="logo" viewBox="0 0 64 64" aria-hidden="true"><circle cx="32" cy="32" r="30" fill="#ffdd00"/><path d="M18 34c4-2 6-8 8-14 2 6 2 12 6 16s10 4 14 0" fill="none" stroke="#141414" stroke-width="4" stroke-linecap="round"/><circle cx="32" cy="44" r="3" fill="#141414"/></svg>
+  <h1>MiFi VPN Panel</h1>
+  <p class="muted">Sign in to manage the Mullvad tunnel</p>
+  <form id="f" autocomplete="on">
+    <label>Username <input name="user" autocomplete="username" required></label>
+    <label>Password <input name="pass" type="password" autocomplete="current-password" required></label>
+    <p id="err" class="err" hidden></p>
+    <button class="btn primary" id="go">Sign in</button>
+  </form>
+</main>
+<script>
+(function(){
+  var f=document.getElementById('f'),err=document.getElementById('err'),go=document.getElementById('go');
+  f.addEventListener('submit',function(e){
+    e.preventDefault();err.hidden=true;go.disabled=true;go.textContent='Signing in…';
+    fetch('api/login',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({user:f.user.value,pass:f.pass.value})}).then(function(r){return r.json().then(function(j){return {ok:r.ok,j:j};});})
+      .then(function(x){ if(x.ok) location.replace('./'); else {err.textContent=x.j.error||'Failed';err.hidden=false;} })
+      .catch(function(){err.textContent='Panel unreachable';err.hidden=false;})
+      .finally(function(){go.disabled=false;go.textContent='Sign in';});
+  });
+})();
+</script>
+</body>
+</html>

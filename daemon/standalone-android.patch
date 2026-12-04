@@ -1,0 +1,2660 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 3de4e3e..d6b6233 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1913,8 +1913,6 @@ dependencies = [
+ [[package]]
+ name = "gotatun"
+ version = "0.10.3"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "2d40029d208ab17a3280079618d4e7c4ef204e2cb3e137d4f7da570a7efe1c21"
+ dependencies = [
+  "aead 0.5.2",
+  "aws-lc-rs",
+@@ -6061,7 +6059,6 @@ dependencies = [
+  "bitflags 2.13.2",
+  "futures",
+  "ipnetwork",
+- "jnix",
+  "libc",
+  "log",
+  "netlink-packet-core",
+@@ -6070,7 +6067,6 @@ dependencies = [
+  "rtnetlink",
+  "system-configuration",
+  "talpid-error",
+- "talpid-types",
+  "talpid-windows",
+  "thiserror 2.0.19",
+  "tokio",
+@@ -6836,8 +6832,6 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
+ [[package]]
+ name = "tun"
+ version = "0.8.14"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "8bb55e468c585e02ef89ba7a1a9848871ac942dfc64547ad4d1166b0f61a98be"
+ dependencies = [
+  "bytes",
+  "cfg-if",
+diff --git a/Cargo.toml b/Cargo.toml
+index 242a972..c05f1b9 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -314,3 +314,9 @@ strip = false
+ lto = "thin"
+ # Back to the cargo default; this profile favours build speed.
+ codegen-units = 16
++
++# LOCAL (standalone Android root-daemon build): gotatun 0.10.3 with the SO_MARK/fwmark plumbing
++# also enabled for `target_os = "android"`. See vendor/gotatun/README.md.
++[patch.crates-io]
++tun = { path = "vendor/tun" }
++gotatun = { path = "vendor/gotatun" }
+diff --git a/mullvad-api/src/https_client.rs b/mullvad-api/src/https_client.rs
+index d1b17c3..57ca07f 100644
+--- a/mullvad-api/src/https_client.rs
++++ b/mullvad-api/src/https_client.rs
+@@ -4,11 +4,6 @@ use crate::{
+ };
+ use domain_fronting::client::ProxyConnection;
+ use futures::future;
+-#[cfg(target_os = "android")]
+-use futures::{
+-    channel::{mpsc, oneshot},
+-    sink::SinkExt,
+-};
+ use hyper_util::rt::TokioIo;
+ use mullvad_encrypted_dns_proxy::Forwarder as EncryptedDNSForwarder;
+ use shadowsocks::{
+@@ -18,8 +13,6 @@ use shadowsocks::{
+     crypto::CipherKind,
+     relay::tcprelay::ProxyClientStream,
+ };
+-#[cfg(target_os = "android")]
+-use std::os::unix::io::{AsRawFd, RawFd};
+ use std::{
+     future::Future,
+     io,
+@@ -55,26 +48,19 @@ impl TryFrom<ParsedShadowsocksConfig> for ServerConfig {
+ #[derive(Clone, Debug)]
+ pub struct HttpsConnector {
+     connection_mode: ApiConnectionMode,
+-    #[cfg(target_os = "android")]
+-    socket_bypass_tx: Option<mpsc::Sender<SocketBypassRequest>>,
+     #[cfg(any(feature = "api-override", test))]
+     disable_tls: bool,
+ }
+ 
+-#[cfg(target_os = "android")]
+-pub type SocketBypassRequest = (RawFd, oneshot::Sender<()>);
+ 
+ impl HttpsConnector {
+     /// Create a new [`HttpsConnector`].
+     pub fn new(
+         connection_mode: ApiConnectionMode,
+-        #[cfg(target_os = "android")] socket_bypass_tx: Option<mpsc::Sender<SocketBypassRequest>>,
+         #[cfg(any(feature = "api-override", test))] disable_tls: bool,
+     ) -> Self {
+         HttpsConnector {
+             connection_mode,
+-            #[cfg(target_os = "android")]
+-            socket_bypass_tx,
+             #[cfg(any(feature = "api-override", test))]
+             disable_tls,
+         }
+@@ -108,8 +94,6 @@ impl HttpsConnector {
+     ) -> io::Result<TokioIo<ApiConnection>> {
+         struct Proxyer<'a> {
+             host: &'a str,
+-            #[cfg(target_os = "android")]
+-            socket_bypass_tx: Option<mpsc::Sender<SocketBypassRequest>>,
+             #[cfg(any(feature = "api-override", test))]
+             disable_tls: bool,
+         }
+@@ -132,18 +116,11 @@ impl HttpsConnector {
+             {
+                 let Proxyer {
+                     host,
+-                    #[cfg(target_os = "android")]
+-                    socket_bypass_tx,
+                     #[cfg(any(feature = "api-override", test))]
+                     disable_tls,
+                 } = self;
+ 
+-                let socket = open_socket(
+-                    first_hop,
+-                    #[cfg(target_os = "android")]
+-                    socket_bypass_tx,
+-                )
+-                .await?;
++                let socket = open_socket(first_hop).await?;
+ 
+                 let proxy = make_proxy_stream(socket).await?;
+ 
+@@ -159,8 +136,6 @@ impl HttpsConnector {
+ 
+         let proxyer = Proxyer {
+             host,
+-            #[cfg(target_os = "android")]
+-            socket_bypass_tx: self.socket_bypass_tx.clone(),
+             #[cfg(any(feature = "api-override", test))]
+             disable_tls: self.disable_tls,
+         };
+@@ -246,17 +221,8 @@ impl HttpsConnector {
+                 let use_http2 = crate::domain_fronting::USE_HTTP2;
+                 let domain_fronting = &config.config();
+                 let connect_tls = async || {
+-                    #[cfg(target_os = "android")]
+-                    let socket_bypass_tx = self.socket_bypass_tx.clone();
+                     let tcp_stream =
+-                        domain_fronting::happy_eyeballs::connect(&config.addrs, move |addr| {
+-                            open_socket(
+-                                addr,
+-                                #[cfg(target_os = "android")]
+-                                socket_bypass_tx.clone(),
+-                            )
+-                        })
+-                        .await?;
++                        domain_fronting::happy_eyeballs::connect(&config.addrs, open_socket).await?;
+                     crate::domain_fronting::cdn_tls_connect(
+                         tcp_stream,
+                         domain_fronting.front_host(),
+@@ -294,24 +260,12 @@ impl HttpsConnector {
+ }
+ 
+ /// Establishes a TCP connection with a peer at the specified socket address.
+-#[instrument(level = Level::TRACE, skip(socket_bypass_tx), ret)]
+-async fn open_socket(
+-    addr: SocketAddr,
+-    #[cfg(target_os = "android")] socket_bypass_tx: Option<mpsc::Sender<SocketBypassRequest>>,
+-) -> std::io::Result<TcpStream> {
++#[instrument(level = Level::TRACE, ret)]
++async fn open_socket(addr: SocketAddr) -> std::io::Result<TcpStream> {
+     let socket = match addr {
+         SocketAddr::V4(_) => TcpSocket::new_v4()?,
+         SocketAddr::V6(_) => TcpSocket::new_v6()?,
+     };
+ 
+-    #[cfg(target_os = "android")]
+-    if let Some(mut tx) = socket_bypass_tx {
+-        let (done_tx, done_rx) = oneshot::channel();
+-        let _ = tx.send((socket.as_raw_fd(), done_tx)).await;
+-        if done_rx.await.is_err() {
+-            tracing::error!("Failed to bypass socket, connection might fail");
+-        }
+-    }
+-
+     socket.connect(addr).await
+ }
+diff --git a/mullvad-api/src/lib.rs b/mullvad-api/src/lib.rs
+index 1a4fa6e..ead0ba3 100644
+--- a/mullvad-api/src/lib.rs
++++ b/mullvad-api/src/lib.rs
+@@ -1,7 +1,5 @@
+ #![allow(rustdoc::private_intra_doc_links)]
+ use async_trait::async_trait;
+-#[cfg(target_os = "android")]
+-use futures::channel::mpsc;
+ use hyper::body::Incoming;
+ use mullvad_types::account::{AccountData, AccountNumber, VoucherSubmission};
+ #[cfg(target_os = "android")]
+@@ -23,8 +21,6 @@ pub mod domain_fronting;
+ mod https_client;
+ pub mod proxy;
+ mod tls_stream;
+-#[cfg(target_os = "android")]
+-pub use crate::https_client::SocketBypassRequest;
+ 
+ mod access;
+ mod address_cache;
+@@ -413,8 +409,6 @@ where
+     address_cache: Arc<AddressCache<B>>,
+     api_availability: availability::ApiAvailability,
+     endpoint: ApiEndpoint,
+-    #[cfg(target_os = "android")]
+-    socket_bypass_tx: Option<mpsc::Sender<SocketBypassRequest>>,
+ }
+ 
+ #[derive(thiserror::Error, Debug)]
+@@ -437,7 +431,6 @@ impl Runtime {
+     pub fn new(
+         handle: tokio::runtime::Handle,
+         endpoint: &ApiEndpoint,
+-        #[cfg(target_os = "android")] socket_bypass_tx: Option<mpsc::Sender<SocketBypassRequest>>,
+     ) -> Self {
+         let address_cache = Arc::new(AddressCache::new(endpoint, None));
+         Runtime {
+@@ -445,8 +438,6 @@ impl Runtime {
+             address_cache,
+             api_availability: ApiAvailability::default(),
+             endpoint: endpoint.clone(),
+-            #[cfg(target_os = "android")]
+-            socket_bypass_tx,
+         }
+     }
+ 
+@@ -457,7 +448,6 @@ impl Runtime {
+         endpoint: &ApiEndpoint,
+         cache_dir: &Path,
+         write_changes: bool,
+-        #[cfg(target_os = "android")] socket_bypass_tx: Option<mpsc::Sender<SocketBypassRequest>>,
+     ) -> Result<Self, Error> {
+         let handle = tokio::runtime::Handle::current();
+ 
+@@ -466,8 +456,6 @@ impl Runtime {
+             return Ok(Self::new(
+                 handle,
+                 endpoint,
+-                #[cfg(target_os = "android")]
+-                socket_bypass_tx,
+             ));
+         }
+ 
+@@ -506,8 +494,6 @@ impl Runtime {
+             address_cache,
+             api_availability,
+             endpoint: endpoint.clone(),
+-            #[cfg(target_os = "android")]
+-            socket_bypass_tx,
+         })
+     }
+ 
+@@ -516,8 +502,6 @@ impl Runtime {
+         self.new_request_service(
+             ApiConnectionMode::Direct,
+             Arc::new(dns_resolver),
+-            #[cfg(target_os = "android")]
+-            None,
+             #[cfg(any(feature = "api-override", test))]
+             false,
+         )
+@@ -529,7 +513,6 @@ impl<B: AddressCacheBacking> Runtime<B> {
+         handle: tokio::runtime::Handle,
+         endpoint: &ApiEndpoint,
+         backing: Arc<B>,
+-        #[cfg(target_os = "android")] socket_bypass_tx: Option<mpsc::Sender<SocketBypassRequest>>,
+     ) -> Runtime<B>
+     where
+         B: AddressCacheBacking,
+@@ -542,8 +525,6 @@ impl<B: AddressCacheBacking> Runtime<B> {
+             address_cache,
+             api_availability: ApiAvailability::default(),
+             endpoint: endpoint.clone(),
+-            #[cfg(target_os = "android")]
+-            socket_bypass_tx,
+         }
+     }
+ 
+@@ -560,8 +541,6 @@ impl<B: AddressCacheBacking> Runtime<B> {
+         let service = self.new_request_service(
+             connection_mode_source,
+             Arc::clone(&self.address_cache),
+-            #[cfg(target_os = "android")]
+-            self.socket_bypass_tx.clone(),
+             #[cfg(any(feature = "api-override", test))]
+             self.endpoint.disable_tls,
+         );
+@@ -581,7 +560,6 @@ impl<B: AddressCacheBacking> Runtime<B> {
+         &self,
+         connection_mode_source: impl Into<ConnectionModeSource>,
+         dns_resolver: Arc<impl DnsResolver>,
+-        #[cfg(target_os = "android")] socket_bypass_tx: Option<mpsc::Sender<SocketBypassRequest>>,
+         #[cfg(any(feature = "api-override", test))] disable_tls: bool,
+     ) -> rest::RequestServiceHandle {
+         rest::RequestService::spawn(
+@@ -589,8 +567,6 @@ impl<B: AddressCacheBacking> Runtime<B> {
+             self.api_availability.clone(),
+             connection_mode_source,
+             dns_resolver,
+-            #[cfg(target_os = "android")]
+-            socket_bypass_tx,
+             #[cfg(any(feature = "api-override", test))]
+             disable_tls,
+         )
+diff --git a/mullvad-api/src/rest.rs b/mullvad-api/src/rest.rs
+index 8b0f690..ec54a2b 100644
+--- a/mullvad-api/src/rest.rs
++++ b/mullvad-api/src/rest.rs
+@@ -1,5 +1,3 @@
+-#[cfg(target_os = "android")]
+-pub use crate::https_client::SocketBypassRequest;
+ use crate::{
+     DnsResolver, SigsumPublicKey,
+     access::AccessTokenStore,
+@@ -198,7 +196,6 @@ impl RequestService {
+         api_availability: ApiAvailability,
+         connection_mode_source: impl Into<ConnectionModeSource>,
+         dns_resolver: Arc<dyn DnsResolver>,
+-        #[cfg(target_os = "android")] socket_bypass_tx: Option<mpsc::Sender<SocketBypassRequest>>,
+         #[cfg(any(feature = "api-override", test))] disable_tls: bool,
+     ) -> RequestServiceHandle {
+         let connection_mode_source = connection_mode_source.into();
+@@ -218,8 +215,6 @@ impl RequestService {
+             let connection_mode = connection_mode_source.initial().await;
+             let connector = HttpsConnector::new(
+                 connection_mode,
+-                #[cfg(target_os = "android")]
+-                socket_bypass_tx.clone(),
+                 #[cfg(any(feature = "api-override", test))]
+                 disable_tls,
+             );
+diff --git a/mullvad-cli/Cargo.toml b/mullvad-cli/Cargo.toml
+index 65cfbcf..cd13bc3 100644
+--- a/mullvad-cli/Cargo.toml
++++ b/mullvad-cli/Cargo.toml
+@@ -39,7 +39,7 @@ vec1 = { workspace = true }
+ mullvad-version.workspace = true
+ winresource.workspace = true
+ 
+-[target.'cfg(all(unix, not(target_os = "android")))'.dependencies]
++[target.'cfg(unix)'.dependencies]
+ clap_complete = { version = "4.4.8" }
+ clap_complete_nushell = "4.6.2"
+ nix = { workspace = true, features = ["signal"] }
+diff --git a/mullvad-cli/src/cmds/mod.rs b/mullvad-cli/src/cmds/mod.rs
+index 5c6b568..b62bfbe 100644
+--- a/mullvad-cli/src/cmds/mod.rs
++++ b/mullvad-cli/src/cmds/mod.rs
+@@ -12,6 +12,8 @@ pub mod custom_vpn;
+ pub mod debug;
+ pub mod dns;
+ pub mod lan;
++// Standalone Android: lockdown mode is not available on the Android code path.
++#[cfg(not(target_os = "android"))]
+ pub mod lockdown;
+ pub mod log;
+ pub mod patch;
+diff --git a/mullvad-cli/src/cmds/relay.rs b/mullvad-cli/src/cmds/relay.rs
+index 36d2f51..ed2773d 100644
+--- a/mullvad-cli/src/cmds/relay.rs
++++ b/mullvad-cli/src/cmds/relay.rs
+@@ -453,7 +453,7 @@ impl Relay {
+                 ipv6_gateway,
+                 routes: None,
+                 // NOTE: Ignored in gRPC
+-                #[cfg(target_os = "linux")]
++                #[cfg(any(target_os = "linux", target_os = "android"))]
+                 fwmark: None,
+             },
+         })
+diff --git a/mullvad-cli/src/cmds/version.rs b/mullvad-cli/src/cmds/version.rs
+index 18f2f49..86c36e4 100644
+--- a/mullvad-cli/src/cmds/version.rs
++++ b/mullvad-cli/src/cmds/version.rs
+@@ -26,6 +26,7 @@ pub async fn print() -> Result<()> {
+         "Is supported", version_info.current_version_supported
+     );
+ 
++    #[cfg(not(target_os = "android"))]
+     if let Some(suggested_upgrade) = version_info.suggested_upgrade {
+         println!("{:22}: {}", "Suggested upgrade", suggested_upgrade.version);
+     } else {
+diff --git a/mullvad-cli/src/format.rs b/mullvad-cli/src/format.rs
+index 99cfdc8..0b43e4d 100644
+--- a/mullvad-cli/src/format.rs
++++ b/mullvad-cli/src/format.rs
+@@ -30,13 +30,17 @@ pub fn print_state(state: &TunnelState, previous_state: Option<&TunnelState>, ve
+     match state {
+         Disconnected {
+             location,
++            // Standalone Android has no lockdown mode.
++            #[cfg(not(target_os = "android"))]
+             locked_down,
+         } => {
+             let old_location = match previous_state {
+                 Some(Disconnected {
+                     location,
++                    #[cfg(not(target_os = "android"))]
+                     locked_down: was_locked_down,
+                 }) => {
++                    #[cfg(not(target_os = "android"))]
+                     if *locked_down && !was_locked_down {
+                         print_option!("Internet access is blocked due to lockdown mode");
+                     } else if !*locked_down && *was_locked_down {
+@@ -46,6 +50,7 @@ pub fn print_state(state: &TunnelState, previous_state: Option<&TunnelState>, ve
+                 }
+                 _ => {
+                     println!("Disconnected");
++                    #[cfg(not(target_os = "android"))]
+                     if *locked_down {
+                         print_option!("Internet access is blocked due to lockdown mode");
+                     }
+diff --git a/mullvad-cli/src/main.rs b/mullvad-cli/src/main.rs
+index d7b77da..a2b51bf 100644
+--- a/mullvad-cli/src/main.rs
++++ b/mullvad-cli/src/main.rs
+@@ -1,13 +1,15 @@
+ use anyhow::Result;
+ use clap::Parser;
+-#[cfg(all(unix, not(target_os = "android")))]
++#[cfg(unix)]
+ use clap::ValueEnum;
+ 
+ mod cmds;
+ mod format;
+ use cmds::*;
+ 
+-use crate::cmds::{reset::SettingsKey, split_tunnel::shared::SplitTunnel};
++#[cfg(not(target_os = "android"))]
++use crate::cmds::split_tunnel::shared::SplitTunnel;
++use crate::cmds::reset::SettingsKey;
+ 
+ pub const BIN_NAME: &str = env!("CARGO_BIN_NAME");
+ 
+@@ -15,7 +17,7 @@ pub const BIN_NAME: &str = env!("CARGO_BIN_NAME");
+ ///
+ /// NOTE: this enum as a copy of [`clap_complete::Shell`],
+ /// with Nushell added.
+-#[cfg(all(unix, not(target_os = "android")))]
++#[cfg(unix)]
+ #[derive(Clone, ValueEnum, Debug)]
+ enum CompletionShell {
+     /// Bourne Again `SHell` (bash)
+@@ -33,7 +35,7 @@ enum CompletionShell {
+     Nushell,
+ }
+ 
+-#[cfg(all(unix, not(target_os = "android")))]
++#[cfg(unix)]
+ impl CompletionShell {
+     fn generate_to(self, dir: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+         use clap::CommandFactory;
+@@ -75,6 +77,7 @@ enum Cli {
+     BetaProgram(beta_program::BetaProgram),
+ 
+     /// Control whether to block network access when disconnected from VPN
++    #[cfg(not(target_os = "android"))]
+     #[clap(subcommand)]
+     LockdownMode(lockdown::LockdownMode),
+ 
+@@ -140,8 +143,6 @@ enum Cli {
+     #[clap(subcommand)]
+     AntiCensorship(anti_censorship::AntiCensorship),
+ 
+-    #[clap(subcommand)]
+-    SplitTunnel(SplitTunnel),
+ 
+     /// Return the state of the VPN tunnel
+     Status {
+@@ -156,12 +157,17 @@ enum Cli {
+     #[clap(subcommand)]
+     Tunnel(tunnel::Tunnel),
+ 
++    // Standalone Android: the split tunnel CLI has no Android implementation.
++    #[cfg(not(target_os = "android"))]
++    #[clap(subcommand)]
++    SplitTunnel(SplitTunnel),
++
+     /// Show information about the current Mullvad version
+     /// and available versions
+     Version,
+ 
+     /// Generate completion scripts for the specified shell
+-    #[cfg(all(unix, not(target_os = "android")))]
++    #[cfg(unix)]
+     #[command(hide = true)]
+     ShellCompletions {
+         /// The shell to generate the script for
+@@ -231,6 +237,7 @@ async fn main() -> Result<()> {
+         Cli::Disconnect { wait } => tunnel_state::disconnect(wait).await,
+         Cli::AutoConnect(cmd) => cmd.handle().await,
+         Cli::BetaProgram(cmd) => cmd.handle().await,
++        #[cfg(not(target_os = "android"))]
+         Cli::LockdownMode(cmd) => cmd.handle().await,
+         Cli::Dns(cmd) => cmd.handle().await,
+         Cli::Lan(cmd) => cmd.handle().await,
+@@ -244,6 +251,7 @@ async fn main() -> Result<()> {
+         } => reset::handle_settings_reset(assume_yes, preserve).await,
+         Cli::Relay(cmd) => cmd.handle().await,
+         Cli::Tunnel(cmd) => cmd.handle().await,
++        #[cfg(not(target_os = "android"))]
+         Cli::SplitTunnel(cmd) => cmd.handle().await,
+         Cli::Status { cmd, args } => status::handle(cmd, args).await,
+         Cli::CustomList(cmd) => cmd.handle().await,
+@@ -253,7 +261,7 @@ async fn main() -> Result<()> {
+         Cli::ExportSettings { file } => patch::export(file).await,
+         Cli::Log(cmd) => cmd.handle().await,
+ 
+-        #[cfg(all(unix, not(target_os = "android")))]
++        #[cfg(unix)]
+         Cli::ShellCompletions { shell, dir } => {
+             use anyhow::Context;
+             // FIXME: The shell completions include hidden commands (including "shell-completions")
+diff --git a/mullvad-daemon/src/api.rs b/mullvad-daemon/src/api.rs
+index f4813f7..f87e9bb 100644
+--- a/mullvad-daemon/src/api.rs
++++ b/mullvad-daemon/src/api.rs
+@@ -1,9 +1,5 @@
+ use std::net::SocketAddr;
+ 
+-#[cfg(target_os = "android")]
+-use crate::DaemonCommand;
+-#[cfg(target_os = "android")]
+-use crate::DaemonEventSender;
+ use futures::{StreamExt, channel::mpsc};
+ use mullvad_api::AddressCache;
+ use mullvad_api::FileAddressCacheBacking;
+@@ -16,8 +12,6 @@ use mullvad_daemon_relay_selector::relay_selector::RelaySelectorIO;
+ use mullvad_encrypted_dns_proxy::state::EncryptedDnsProxyState;
+ use mullvad_management_interface::async_trait;
+ use mullvad_types::access_method::{AccessMethod, BuiltInAccessMethod};
+-#[cfg(target_os = "android")]
+-use talpid_core::mpsc::Sender;
+ use talpid_types::net::AllowedEndpoint;
+ use talpid_types::net::Endpoint;
+ use talpid_types::net::TransportProtocol;
+@@ -136,25 +130,6 @@ pub fn allowed_clients(connection_mode: &ApiConnectionMode) -> AllowedClients {
+     }
+ }
+ 
+-#[cfg(target_os = "android")]
+-pub(crate) fn create_bypass_tx(
+-    daemon_tx: DaemonEventSender<DaemonCommand>,
+-) -> Option<mpsc::Sender<mullvad_api::SocketBypassRequest>> {
+-    let (bypass_tx, mut bypass_rx) = mpsc::channel(1);
+-    tokio::spawn(async move {
+-        while let Some((raw_fd, done_tx)) = bypass_rx.next().await {
+-            if daemon_tx
+-                .send(DaemonCommand::BypassSocket(raw_fd, done_tx))
+-                .is_err()
+-            {
+-                log::error!("Can't send socket bypass request to daemon");
+-                break;
+-            }
+-        }
+-    });
+-    Some(bypass_tx)
+-}
+-
+ /// Forwards the received values from `offline_state_rx` to the [`ApiAvailability`].
+ pub(crate) fn forward_offline_state(
+     api_availability: ApiAvailability,
+diff --git a/mullvad-daemon/src/cli.rs b/mullvad-daemon/src/cli.rs
+index 5b8b69c..f54cea8 100644
+--- a/mullvad-daemon/src/cli.rs
++++ b/mullvad-daemon/src/cli.rs
+@@ -96,8 +96,11 @@ pub enum Command {
+ }
+ 
+ impl From<CommandFlags> for Command {
++    #[cfg_attr(target_os = "android", expect(unused_variables))]
+     fn from(f: CommandFlags) -> Self {
+-        let command_flags = [
++        // NOTE(local): typed `Vec`, because on standalone Android every entry is compiled out and
++        // an empty array literal then has no inferable element type.
++        let command_flags: Vec<(bool, Command)> = [
+             #[cfg(target_os = "linux")]
+             (
+                 f.initialize_early_boot_firewall,
+@@ -109,7 +112,8 @@ impl From<CommandFlags> for Command {
+             (f.register_service, Command::RegisterService),
+             #[cfg(target_os = "macos")]
+             (f.launch_daemon_status, Command::LaunchDaemonStatus),
+-        ];
++        ]
++        .into();
+ 
+         command_flags
+             .into_iter()
+@@ -135,6 +139,11 @@ fn create_config() -> Config {
+ 
+     Config {
+         log_level,
++        // LOCAL (standalone Android): the device has a no-log policy, so the daemon never writes
++        // a log file there. Logs go to stdout/stderr only (default level: Error).
++        #[cfg(target_os = "android")]
++        log_to_file: false,
++        #[cfg(not(target_os = "android"))]
+         log_to_file: !app.disable_log_to_file,
+         log_stdout_timestamps: !app.disable_stdout_timestamps,
+         command: app.command.into(),
+diff --git a/mullvad-daemon/src/geoip.rs b/mullvad-daemon/src/geoip.rs
+index 0c89b48..58d7653 100644
+--- a/mullvad-daemon/src/geoip.rs
++++ b/mullvad-daemon/src/geoip.rs
+@@ -76,8 +76,6 @@ impl GeoIpHandler {
+                 api_availability.clone(),
+                 ApiConnectionMode::Direct,
+                 Arc::new(dns_resolver.clone()),
+-                #[cfg(target_os = "android")]
+-                None,
+                 #[cfg(feature = "api-override")]
+                 false,
+             )
+diff --git a/mullvad-daemon/src/lib.rs b/mullvad-daemon/src/lib.rs
+index b4abe88..86d235e 100644
+--- a/mullvad-daemon/src/lib.rs
++++ b/mullvad-daemon/src/lib.rs
+@@ -3,10 +3,11 @@
+ 
+ mod access_method;
+ pub mod account_history;
++// LOCAL: JNI/ConnectivityListener based; unused by the standalone Android daemon.
++#[cfg(any())]
+ mod android_dns;
+ mod api;
+ mod api_address_updater;
+-#[cfg(not(target_os = "android"))]
+ mod cleanup;
+ mod custom_list;
+ #[cfg(feature = "custom-vpn")]
+@@ -21,7 +22,6 @@ pub mod logging;
+ mod macos;
+ pub mod management_interface;
+ mod migrations;
+-#[cfg(not(target_os = "android"))]
+ pub mod rpc_uniqueness_check;
+ pub mod runtime;
+ pub mod settings;
+@@ -88,8 +88,6 @@ use mullvad_update::version::rollout::Rollout;
+ use settings::SettingsPersister;
+ #[cfg(any(target_os = "windows", target_os = "android", target_os = "macos"))]
+ use std::collections::HashSet;
+-#[cfg(target_os = "android")]
+-use std::os::unix::io::RawFd;
+ use std::{collections::BTreeSet, path::Path};
+ use std::{
+     marker::PhantomData,
+@@ -98,8 +96,6 @@ use std::{
+     sync::{Arc, Weak},
+     time::Duration,
+ };
+-#[cfg(target_os = "android")]
+-use talpid_core::connectivity_listener::ConnectivityListener;
+ #[cfg(not(target_os = "android"))]
+ use talpid_core::tunnel_state_machine::LockdownMode;
+ use talpid_core::{
+@@ -109,8 +105,6 @@ use talpid_core::{
+ };
+ use talpid_error::ErrorExt;
+ use talpid_routing::RouteManagerHandle;
+-#[cfg(target_os = "android")]
+-use talpid_types::android::AndroidContext;
+ #[cfg(target_os = "windows")]
+ use talpid_types::split_tunnel::ExcludedProcess;
+ use talpid_types::{
+@@ -416,10 +410,6 @@ pub enum DaemonCommand {
+         // If true, also shut down the daemon
+         shutdown: bool,
+     },
+-    /// Causes a socket to bypass the tunnel. This has no effect when connected. It is only used
+-    /// to bypass the tunnel in blocking states.
+-    #[cfg(target_os = "android")]
+-    BypassSocket(RawFd, oneshot::Sender<()>),
+     /// Initialize a google play purchase through the API.
+     #[cfg(target_os = "android")]
+     InitPlayPurchase(ResponseTx<PlayExternalObfuscatedAccountId, Error>),
+@@ -724,8 +714,6 @@ pub struct DaemonConfig {
+     pub cache_dir: PathBuf,
+     pub rpc_socket_path: PathBuf,
+     pub endpoint: ApiEndpoint,
+-    #[cfg(target_os = "android")]
+-    pub android_context: AndroidContext,
+     pub log_handle: logging::LogHandle,
+ }
+ 
+@@ -793,23 +781,14 @@ impl Daemon {
+ 
+         let (internal_event_tx, internal_event_rx) = daemon_command_channel.destructure();
+ 
+-        #[cfg(target_os = "android")]
+-        let connectivity_listener = ConnectivityListener::new(config.android_context.clone())
+-            .inspect_err(|error| {
+-                log::error!(
+-                    "{}",
+-                    error.display_chain_with_msg("Failed to start connectivity listener")
+-                );
+-            })
+-            .map_err(|_| Error::DaemonUnavailable)?;
++        // LOCAL (standalone Android): no JNI connectivity listener. The tunnel state machine
++        // runs the Linux (netlink) offline monitor instead.
+ 
+         mullvad_api::proxy::ApiConnectionMode::try_delete_cache(&config.cache_dir).await;
+         let api_runtime = mullvad_api::Runtime::with_cache(
+             &config.endpoint,
+             &config.cache_dir,
+             true,
+-            #[cfg(target_os = "android")]
+-            api::create_bypass_tx(internal_event_tx.to_specialized_sender()),
+         )
+         .await
+         .map_err(Error::InitRpcFactory)?;
+@@ -947,12 +926,11 @@ impl Daemon {
+         });
+ 
+         let route_manager = RouteManagerHandle::spawn(
+-            #[cfg(target_os = "linux")]
++            // LOCAL: standalone Android uses the Linux netlink route manager (fwmark + table).
++            #[cfg(any(target_os = "linux", target_os = "android"))]
+             mullvad_types::TUNNEL_FWMARK,
+-            #[cfg(target_os = "linux")]
++            #[cfg(any(target_os = "linux", target_os = "android"))]
+             mullvad_types::TUNNEL_TABLE_ID,
+-            #[cfg(target_os = "android")]
+-            config.android_context.clone(),
+         )
+         .await
+         .map_err(Error::RouteManager)?;
+@@ -983,10 +961,12 @@ impl Daemon {
+             route_manager.clone(),
+             #[cfg(target_os = "windows")]
+             volume_update_rx,
++            // LOCAL: standalone Android uses the same policy-routing identifiers as Linux.
+             #[cfg(target_os = "android")]
+-            config.android_context,
+-            #[cfg(target_os = "android")]
+-            connectivity_listener.clone(),
++            tunnel_state_machine::LinuxNetworkingIdentifiers {
++                fwmark: mullvad_types::TUNNEL_FWMARK,
++                table_id: mullvad_types::TUNNEL_TABLE_ID,
++            },
+             #[cfg(target_os = "linux")]
+             tunnel_state_machine::LinuxNetworkingIdentifiers {
+                 fwmark: mullvad_types::TUNNEL_FWMARK,
+@@ -1066,10 +1046,8 @@ impl Daemon {
+         let location_handler = GeoIpHandler::new(
+             internal_event_tx.clone().to_specialized_sender(),
+             api_handle.availability.clone(),
+-            #[cfg(not(target_os = "android"))]
++            // LOCAL: the Android resolver depended on the JNI connectivity listener.
+             mullvad_api::DefaultDnsResolver,
+-            #[cfg(target_os = "android")]
+-            android_dns::AndroidDnsResolver::new(connectivity_listener),
+         );
+ 
+         let leak_checker = {
+@@ -1668,8 +1646,6 @@ impl Daemon {
+             }
+             PrepareRestart { shutdown } => self.on_prepare_restart(shutdown),
+             #[cfg(target_os = "android")]
+-            BypassSocket(fd, tx) => self.on_bypass_socket(fd, tx),
+-            #[cfg(target_os = "android")]
+             InitPlayPurchase(tx) => self.on_init_play_purchase(tx),
+             #[cfg(target_os = "android")]
+             VerifyPlayPurchase(tx, play_purchase) => {
+@@ -3412,20 +3388,6 @@ impl Daemon {
+         }
+     }
+ 
+-    #[cfg(target_os = "android")]
+-    fn on_bypass_socket(&mut self, fd: RawFd, tx: oneshot::Sender<()>) {
+-        match self.tunnel_state {
+-            // When connected, the API connection shouldn't be bypassed.
+-            TunnelState::Connected { .. } => {
+-                log::trace!("Not bypassing connection because the tunnel is up");
+-                let _ = tx.send(());
+-            }
+-            _ => {
+-                self.send_tunnel_command(TunnelCommand::BypassSocket(fd, tx));
+-            }
+-        }
+-    }
+-
+     #[cfg(target_os = "android")]
+     fn on_init_play_purchase(&mut self, tx: ResponseTx<PlayExternalObfuscatedAccountId, Error>) {
+         let manager = self.account_manager.clone();
+diff --git a/mullvad-daemon/src/settings/mod.rs b/mullvad-daemon/src/settings/mod.rs
+index 6ad1faf..1fd5d97 100644
+--- a/mullvad-daemon/src/settings/mod.rs
++++ b/mullvad-daemon/src/settings/mod.rs
+@@ -226,8 +226,8 @@ impl SettingsPersister {
+             }
+         };
+ 
+-        if cfg!(target_os = "android") {
+-            // Auto-connect is managed by Android itself.
++        // LOCAL: standalone Android has no app-side auto-connect manager; honour the setting
++        if cfg!(any()) {
+             result.settings.auto_connect = false;
+         }
+         if crate::version::is_beta_version() {
+diff --git a/mullvad-daemon/src/tunnel.rs b/mullvad-daemon/src/tunnel.rs
+index 5d792c9..1f1a3ec 100644
+--- a/mullvad-daemon/src/tunnel.rs
++++ b/mullvad-daemon/src/tunnel.rs
+@@ -278,7 +278,7 @@ impl InnerParametersGenerator {
+                 ipv4_gateway: endpoint.ipv4_gateway,
+                 ipv6_gateway: Some(endpoint.ipv6_gateway),
+                 routes,
+-                #[cfg(target_os = "linux")]
++                #[cfg(any(target_os = "linux", target_os = "android"))]
+                 fwmark: Some(mullvad_types::TUNNEL_FWMARK),
+             },
+             options: self
+diff --git a/mullvad-management-interface/src/client.rs b/mullvad-management-interface/src/client.rs
+index f2e1944..4a5ed2d 100644
+--- a/mullvad-management-interface/src/client.rs
++++ b/mullvad-management-interface/src/client.rs
+@@ -1,6 +1,6 @@
+ //! Client that returns and takes mullvad types as arguments instead of prost-generated types
+ use crate::types;
+-#[cfg(not(target_os = "android"))]
++// standalone Android: use the non-Android code path
+ use futures::{Stream, StreamExt};
+ use mullvad_types::{
+     access_method::AccessMethodSetting,
+@@ -10,7 +10,7 @@ use mullvad_types::{
+     states::TunnelState,
+     version::AppVersionInfo,
+ };
+-#[cfg(not(target_os = "android"))]
++// standalone Android: use the non-Android code path
+ use mullvad_types::{
+     access_method::{self, AccessMethod},
+     account::{AccountData, AccountNumber, VoucherSubmission},
+@@ -23,18 +23,18 @@ use mullvad_types::{
+     wireguard::{PublicKey, QuantumResistantState, RotationInterval},
+ };
+ use std::net::IpAddr;
+-#[cfg(not(target_os = "android"))]
++// standalone Android: use the non-Android code path
+ use std::{path::Path, str::FromStr};
+ #[cfg(target_os = "windows")]
+ use talpid_types::split_tunnel::ExcludedProcess;
+-#[cfg(not(target_os = "android"))]
++// standalone Android: use the non-Android code path
+ use tonic::{Code, Status};
+ 
+ type Error = super::Error;
+ 
+ pub type Result<T> = std::result::Result<T, super::Error>;
+ 
+-#[cfg(not(target_os = "android"))]
++// standalone Android: use the non-Android code path
+ #[derive(Debug, Clone)]
+ pub struct MullvadProxyClient(crate::ManagementServiceClient);
+ 
+@@ -100,7 +100,7 @@ impl TryFrom<types::daemon_event::Event> for DaemonEvent {
+     }
+ }
+ 
+-#[cfg(not(target_os = "android"))]
++// standalone Android: use the non-Android code path
+ impl MullvadProxyClient {
+     pub async fn new() -> Result<Self> {
+         #[expect(deprecated)]
+@@ -729,7 +729,7 @@ impl MullvadProxyClient {
+     }
+ }
+ 
+-#[cfg(not(target_os = "android"))]
++// standalone Android: use the non-Android code path
+ fn map_device_error(status: Status) -> Error {
+     match status.code() {
+         // FIXME: HACK: Management interface uses `StatusCode` to identify throttling
+@@ -748,7 +748,7 @@ fn map_device_error(status: Status) -> Error {
+     }
+ }
+ 
+-#[cfg(not(target_os = "android"))]
++// standalone Android: use the non-Android code path
+ fn map_custom_list_error(status: Status) -> Error {
+     match (status.code(), status.details()) {
+         (Code::NotFound, crate::CUSTOM_LIST_LIST_NOT_FOUND_DETAILS) => {
+@@ -759,7 +759,7 @@ fn map_custom_list_error(status: Status) -> Error {
+     }
+ }
+ 
+-#[cfg(not(target_os = "android"))]
++// standalone Android: use the non-Android code path
+ fn map_api_access_method_error(status: Status) -> Error {
+     match (status.code(), status.details()) {
+         (Code::AlreadyExists, crate::API_ACCESS_METHOD_EXISTS_DETAILS) => {
+@@ -796,10 +796,10 @@ impl TryFrom<types::LeakInfo> for LeakInfo {
+     }
+ }
+ 
+-#[cfg(not(target_os = "android"))]
++// standalone Android: use the non-Android code path
+ pub struct RelaySelectorClient(crate::RelaySelectorServiceClient);
+ 
+-#[cfg(not(target_os = "android"))]
++// standalone Android: use the non-Android code path
+ impl RelaySelectorClient {
+     pub async fn new() -> Result<Self> {
+         let channel = crate::grpc_transport_channel().await?;
+diff --git a/mullvad-management-interface/src/lib.rs b/mullvad-management-interface/src/lib.rs
+index 7050036..6a23bfc 100644
+--- a/mullvad-management-interface/src/lib.rs
++++ b/mullvad-management-interface/src/lib.rs
+@@ -1,7 +1,7 @@
+ pub mod client;
+ pub mod types;
+ 
+-#[cfg(unix)]
++#[cfg(all(unix, not(target_os = "android")))]
+ use std::{env, fs, os::unix::fs::PermissionsExt};
+ use std::{
+     future::Future,
+@@ -12,10 +12,10 @@ use std::{
+ };
+ use tipsy::Endpoint as IpcEndpoint;
+ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+-#[cfg(not(target_os = "android"))]
++// standalone Android: use the non-Android code path
+ use tonic::transport::{Endpoint, Uri};
+ use tonic::transport::{Server, server::Connected};
+-#[cfg(not(target_os = "android"))]
++// standalone Android: use the non-Android code path
+ use tower::service_fn;
+ 
+ pub use tonic::{Code, Request, Response, Status, async_trait, transport::Channel};
+@@ -28,9 +28,12 @@ pub use types::{RelaySelectorService, RelaySelectorServiceClient, RelaySelectorS
+ 
+ #[cfg(unix)]
+ use std::sync::LazyLock;
+-#[cfg(unix)]
++#[cfg(all(unix, not(target_os = "android")))]
+ static MULLVAD_MANAGEMENT_SOCKET_GROUP: LazyLock<Option<String>> =
+     LazyLock::new(|| env::var("MULLVAD_MANAGEMENT_SOCKET_GROUP").ok());
++// LOCAL (standalone Android): group lookup needs `getgrnam_r`, which only exists from API 24.
++#[cfg(target_os = "android")]
++static MULLVAD_MANAGEMENT_SOCKET_GROUP: LazyLock<Option<String>> = LazyLock::new(|| None);
+ 
+ pub const API_ACCESS_METHOD_EXISTS_DETAILS: &[u8] = b"api_access_method_exists";
+ pub const CUSTOM_LIST_LIST_NOT_FOUND_DETAILS: &[u8] = b"custom_list_list_not_found";
+@@ -132,7 +135,7 @@ impl From<tonic::Status> for Error {
+     }
+ }
+ 
+-#[cfg(not(target_os = "android"))]
++// standalone Android: use the non-Android code path
+ #[deprecated(note = "Prefer MullvadProxyClient")]
+ pub async fn new_management_service_client() -> Result<ManagementServiceClient, Error> {
+     grpc_transport_channel()
+@@ -142,7 +145,7 @@ pub async fn new_management_service_client() -> Result<ManagementServiceClient,
+ 
+ /// Create a [Channel] for communication between any of the available gRPC clients (e.g.
+ /// [ManagementServiceClient]) and the management interface gRPC service.
+-#[cfg(not(target_os = "android"))]
++// standalone Android: use the non-Android code path
+ pub(crate) async fn grpc_transport_channel() -> Result<Channel, Error> {
+     use futures::TryFutureExt;
+ 
+@@ -157,7 +160,7 @@ pub(crate) async fn grpc_transport_channel() -> Result<Channel, Error> {
+         .map_err(Error::GrpcTransportError)
+ }
+ 
+-#[cfg(not(target_os = "android"))]
++// standalone Android: use the non-Android code path
+ pub use client::MullvadProxyClient;
+ 
+ pub type ServerJoinHandle = tokio::task::JoinHandle<()>;
+@@ -175,7 +178,7 @@ pub fn spawn_rpc_server(
+     // Extract the path first, since `incoming()` takes ownership.
+     // Note: `endpoint.clone()` is not safe to use due to a use-after-free in `tipsy`.
+     // See https://github.com/aschey/tipsy/issues/50.
+-    #[cfg(unix)]
++    #[cfg(all(unix, not(target_os = "android")))]
+     let endpoint_path = endpoint.path().to_owned();
+ 
+     let incoming = endpoint
+@@ -183,7 +186,7 @@ pub fn spawn_rpc_server(
+         .map_err(Error::StartServerError)?
+         .map_ok(StreamBox);
+ 
+-    #[cfg(unix)]
++    #[cfg(all(unix, not(target_os = "android")))]
+     if let Some(group_name) = MULLVAD_MANAGEMENT_SOCKET_GROUP.as_ref() {
+         let group = nix::unistd::Group::from_name(group_name)
+             .map_err(Error::ObtainGidError)?
+diff --git a/mullvad-management-interface/src/types/conversions/custom_tunnel.rs b/mullvad-management-interface/src/types/conversions/custom_tunnel.rs
+index 1c2be5c..7f29ae4 100644
+--- a/mullvad-management-interface/src/types/conversions/custom_tunnel.rs
++++ b/mullvad-management-interface/src/types/conversions/custom_tunnel.rs
+@@ -75,7 +75,7 @@ impl TryFrom<proto::WireguardConfig> for wireguard::ConnectionConfig {
+             ipv6_gateway,
+             // NOTE: Not visible to protobuf clients, and custom tunnels cannot set this.
+             routes: None,
+-            #[cfg(target_os = "linux")]
++            #[cfg(any(target_os = "linux", target_os = "android"))]
+             fwmark: Some(mullvad_types::TUNNEL_FWMARK),
+         })
+     }
+diff --git a/mullvad-paths/src/cache.rs b/mullvad-paths/src/cache.rs
+index 26f36a4..92b020d 100644
+--- a/mullvad-paths/src/cache.rs
++++ b/mullvad-paths/src/cache.rs
+@@ -19,7 +19,7 @@ pub fn get_cache_dir() -> Result<PathBuf> {
+     }
+ }
+ 
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "android"))]
+ pub fn get_default_cache_dir() -> Result<PathBuf> {
+     let dir = PathBuf::from("/var/cache").join(crate::PRODUCT_NAME);
+     Ok(dir)
+diff --git a/mullvad-paths/src/lib.rs b/mullvad-paths/src/lib.rs
+index 1790f94..db443c3 100644
+--- a/mullvad-paths/src/lib.rs
++++ b/mullvad-paths/src/lib.rs
+@@ -1,4 +1,4 @@
+-#![cfg(not(target_os = "android"))]
++// NOTE(local): also built for the standalone (root daemon) Android target.
+ 
+ use std::io;
+ 
+@@ -76,7 +76,9 @@ mod cache;
+ pub use crate::cache::{cache_dir, get_cache_dir, get_default_cache_dir};
+ 
+ mod logs;
+-pub use crate::logs::{frontend_log_dir, get_default_log_dir, get_log_dir, log_dir};
++#[cfg(not(target_os = "android"))]
++pub use crate::logs::frontend_log_dir;
++pub use crate::logs::{get_default_log_dir, get_log_dir, log_dir};
+ 
+ pub mod resources;
+ pub use crate::resources::{get_default_resource_dir, get_resource_dir};
+diff --git a/mullvad-paths/src/logs.rs b/mullvad-paths/src/logs.rs
+index 8823632..137febc 100644
+--- a/mullvad-paths/src/logs.rs
++++ b/mullvad-paths/src/logs.rs
+@@ -48,6 +48,7 @@ pub fn frontend_log_dir() -> Result<PathBuf> {
+         .map_err(Error::FindDirError)
+ }
+ 
++#[cfg(not(target_os = "android"))]
+ fn local_log_dir() -> std::io::Result<PathBuf> {
+     use std::io;
+     // NOTE: These invocations to different `dirs` functions is due to Electron's app.getPath API:
+@@ -56,6 +57,8 @@ fn local_log_dir() -> std::io::Result<PathBuf> {
+         target_os = "linux" => { dirs::config_local_dir() }
+         target_os = "macos" => { dirs::home_dir() }
+         target_os = "windows" => { dirs::data_local_dir() }
++        // Standalone Android has no per-user log directory.
++        target_os = "android" => { None }
+     }
+     .ok_or(io::Error::from(io::ErrorKind::NotFound))
+ }
+diff --git a/mullvad-paths/src/rpc_socket.rs b/mullvad-paths/src/rpc_socket.rs
+index 80eb436..a144814 100644
+--- a/mullvad-paths/src/rpc_socket.rs
++++ b/mullvad-paths/src/rpc_socket.rs
+@@ -7,7 +7,7 @@ pub fn get_rpc_socket_path() -> PathBuf {
+     }
+ }
+ 
+-#[cfg(any(target_os = "linux", target_os = "macos"))]
++#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+ pub fn get_default_rpc_socket_path() -> PathBuf {
+     PathBuf::from("/var/run/mullvad-vpn")
+ }
+diff --git a/mullvad-types/src/lib.rs b/mullvad-types/src/lib.rs
+index b76aa34..c7818f5 100644
+--- a/mullvad-types/src/lib.rs
++++ b/mullvad-types/src/lib.rs
+@@ -19,9 +19,10 @@ mod custom_tunnel;
+ pub use crate::custom_tunnel::*;
+ 
+ // b"mole" is [ 0x6d, 0x6f 0x6c, 0x65 ]
+-#[cfg(target_os = "linux")]
++// LOCAL: also used on standalone Android, which uses the Linux policy-routing scheme.
++#[cfg(any(target_os = "linux", target_os = "android"))]
+ pub const TUNNEL_TABLE_ID: u32 = 0x6d6f6c65;
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "android"))]
+ pub const TUNNEL_FWMARK: u32 = 0x6d6f6c65;
+ 
+ pub use constraints::Intersection;
+diff --git a/talpid-core/src/lib.rs b/talpid-core/src/lib.rs
+index 3cf87b5..21a6176 100644
+--- a/talpid-core/src/lib.rs
++++ b/talpid-core/src/lib.rs
+@@ -30,5 +30,7 @@ mod linux;
+ pub(crate) mod resolver;
+ 
+ /// Connectivity monitor for Android
+-#[cfg(target_os = "android")]
++// LOCAL: disabled for the standalone Android root daemon. It is JNI-based (it calls into the
++// Mullvad Java app) and the Linux netlink offline monitor is used instead.
++#[cfg(any())]
+ pub mod connectivity_listener;
+diff --git a/talpid-core/src/offline/mod.rs b/talpid-core/src/offline/mod.rs
+index da8914e..d39ccc4 100644
+--- a/talpid-core/src/offline/mod.rs
++++ b/talpid-core/src/offline/mod.rs
+@@ -1,9 +1,7 @@
+-#[cfg(target_os = "android")]
+-use crate::connectivity_listener::ConnectivityListener;
+ use futures::channel::mpsc::UnboundedSender;
+ use std::sync::LazyLock;
+ use talpid_error::ErrorExt;
+-#[cfg(not(target_os = "android"))]
++// standalone Android: use the non-Android code path
+ use talpid_routing::RouteManagerHandle;
+ use talpid_types::net::Connectivity;
+ 
+@@ -15,14 +13,10 @@ mod imp;
+ #[path = "windows.rs"]
+ mod imp;
+ 
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "android"))]
+ #[path = "linux.rs"]
+ mod imp;
+ 
+-#[cfg(target_os = "android")]
+-#[path = "android.rs"]
+-mod imp;
+-
+ /// Disables offline monitor
+ static FORCE_DISABLE_OFFLINE_MONITOR: LazyLock<bool> = LazyLock::new(|| {
+     std::env::var("TALPID_DISABLE_OFFLINE_MONITOR")
+@@ -43,21 +37,17 @@ impl MonitorHandle {
+ 
+ pub async fn spawn_monitor(
+     sender: UnboundedSender<Connectivity>,
+-    #[cfg(not(target_os = "android"))] route_manager: RouteManagerHandle,
+-    #[cfg(target_os = "linux")] fwmark: Option<u32>,
+-    #[cfg(target_os = "android")] connectivity_listener: ConnectivityListener,
++    route_manager: RouteManagerHandle,
++    #[cfg(any(target_os = "linux", target_os = "android"))] fwmark: Option<u32>,
+ ) -> MonitorHandle {
+     let monitor = if *FORCE_DISABLE_OFFLINE_MONITOR {
+         None
+     } else {
+         imp::spawn_monitor(
+             sender,
+-            #[cfg(not(target_os = "android"))]
+             route_manager,
+-            #[cfg(target_os = "linux")]
++            #[cfg(any(target_os = "linux", target_os = "android"))]
+             fwmark,
+-            #[cfg(target_os = "android")]
+-            connectivity_listener,
+         )
+         .await
+         .inspect_err(|error| {
+diff --git a/talpid-core/src/tunnel_state_machine/connected_state.rs b/talpid-core/src/tunnel_state_machine/connected_state.rs
+index b2a09c5..d660813 100644
+--- a/talpid-core/src/tunnel_state_machine/connected_state.rs
++++ b/talpid-core/src/tunnel_state_machine/connected_state.rs
+@@ -356,7 +356,8 @@ impl ConnectedState {
+             Some(TunnelCommand::Block(reason)) => {
+                 self.disconnect(shared_values, AfterDisconnect::Block(reason))
+             }
+-            #[cfg(target_os = "android")]
++            // LOCAL: no socket-bypass IPC on standalone Android (sockets are marked directly).
++            #[cfg(any())]
+             Some(TunnelCommand::BypassSocket(fd, done_tx)) => {
+                 shared_values.bypass_socket(fd, done_tx);
+                 SameState(self)
+diff --git a/talpid-core/src/tunnel_state_machine/connecting_state.rs b/talpid-core/src/tunnel_state_machine/connecting_state.rs
+index b92b687..bdeef3f 100644
+--- a/talpid-core/src/tunnel_state_machine/connecting_state.rs
++++ b/talpid-core/src/tunnel_state_machine/connecting_state.rs
+@@ -34,8 +34,6 @@ use talpid_dns::DnsConfig;
+ 
+ pub(crate) type TunnelCloseEvent = Fuse<oneshot::Receiver<Option<ErrorStateCause>>>;
+ 
+-#[cfg(target_os = "android")]
+-const MAX_ATTEMPTS_WITH_SAME_TUN: u32 = 5;
+ const MIN_TUNNEL_ALIVE_TIME: Duration = Duration::from_millis(1000);
+ #[cfg(target_os = "windows")]
+ const MAX_ATTEMPT_CREATE_TUN: u32 = 4;
+@@ -134,16 +132,9 @@ impl ConnectingState {
+                     #[cfg(target_os = "android")]
+                     {
+                         shared_values.prepare_tun_config(false);
+-                        if retry_attempt > 0
+-                            && retry_attempt.is_multiple_of(MAX_ATTEMPTS_WITH_SAME_TUN)
+-                            && let Err(error) =
+-                                shared_values.tun_provider.lock().unwrap().open_tun_forced()
+-                        {
+-                            log::error!(
+-                                "{}",
+-                                error.display_chain_with_msg("Failed to recreate tun device")
+-                            );
+-                        }
++                        // Standalone Android opens /dev/net/tun directly, so there is no need to
++                        // force-recreate the tunnel device between retries; each tunnel start
++                        // opens a fresh device.
+                     }
+ 
+                     let connecting_state = Self::start_tunnel(
+@@ -498,7 +489,8 @@ impl ConnectingState {
+             Some(TunnelCommand::Block(reason)) => {
+                 self.disconnect(shared_values, AfterDisconnect::Block(reason))
+             }
+-            #[cfg(target_os = "android")]
++            // LOCAL: no socket-bypass IPC on standalone Android (sockets are marked directly).
++            #[cfg(any())]
+             Some(TunnelCommand::BypassSocket(fd, done_tx)) => {
+                 shared_values.bypass_socket(fd, done_tx);
+                 SameState(self)
+diff --git a/talpid-core/src/tunnel_state_machine/disconnected_state.rs b/talpid-core/src/tunnel_state_machine/disconnected_state.rs
+index 997c477..2081896 100644
+--- a/talpid-core/src/tunnel_state_machine/disconnected_state.rs
++++ b/talpid-core/src/tunnel_state_machine/disconnected_state.rs
+@@ -48,7 +48,9 @@ impl DisconnectedState {
+         Self::set_firewall_policy(shared_values, should_reset_firewall);
+         #[cfg(target_os = "linux")]
+         shared_values.reset_connectivity_check();
+-        #[cfg(target_os = "android")]
++        // Standalone Android: the tunnel device is a plain fd owned by the tunnel monitor and is
++        // closed when dropped; there is no VpnService interface to release.
++        #[cfg(any())]
+         shared_values.tun_provider.lock().unwrap().close_tun();
+ 
+         Self::construct_state_transition(shared_values)
+@@ -233,7 +235,8 @@ impl TunnelState for DisconnectedState {
+             }
+             Some(TunnelCommand::Connect) => NewState(ConnectingState::enter(shared_values, 0)),
+             Some(TunnelCommand::Block(_reason)) => SameState(self),
+-            #[cfg(target_os = "android")]
++            // LOCAL: no socket-bypass IPC on standalone Android (sockets are marked directly).
++            #[cfg(any())]
+             Some(TunnelCommand::BypassSocket(fd, done_tx)) => {
+                 shared_values.bypass_socket(fd, done_tx);
+                 SameState(self)
+diff --git a/talpid-core/src/tunnel_state_machine/disconnecting_state.rs b/talpid-core/src/tunnel_state_machine/disconnecting_state.rs
+index 00a6544..66a5845 100644
+--- a/talpid-core/src/tunnel_state_machine/disconnecting_state.rs
++++ b/talpid-core/src/tunnel_state_machine/disconnecting_state.rs
+@@ -111,7 +111,8 @@ impl DisconnectingState {
+                     self.after_disconnect = AfterDisconnect::Nothing;
+                 }
+             }
+-            #[cfg(target_os = "android")]
++            // LOCAL: no socket-bypass IPC on standalone Android (sockets are marked directly).
++            #[cfg(any())]
+             Some(TunnelCommand::BypassSocket(fd, done_tx)) => {
+                 shared_values.bypass_socket(fd, done_tx);
+             }
+diff --git a/talpid-core/src/tunnel_state_machine/error_state.rs b/talpid-core/src/tunnel_state_machine/error_state.rs
+index 2a5ad58..3eec652 100644
+--- a/talpid-core/src/tunnel_state_machine/error_state.rs
++++ b/talpid-core/src/tunnel_state_machine/error_state.rs
+@@ -240,7 +240,8 @@ impl TunnelState for ErrorState {
+             Some(TunnelCommand::Block(reason)) => {
+                 NewState(ErrorState::enter(shared_values, reason))
+             }
+-            #[cfg(target_os = "android")]
++            // LOCAL: no socket-bypass IPC on standalone Android (sockets are marked directly).
++            #[cfg(any())]
+             Some(TunnelCommand::BypassSocket(fd, done_tx)) => {
+                 shared_values.bypass_socket(fd, done_tx);
+                 SameState(self)
+diff --git a/talpid-core/src/tunnel_state_machine/mod.rs b/talpid-core/src/tunnel_state_machine/mod.rs
+index dcca3de..d12566a 100644
+--- a/talpid-core/src/tunnel_state_machine/mod.rs
++++ b/talpid-core/src/tunnel_state_machine/mod.rs
+@@ -36,8 +36,6 @@ use futures::{
+     channel::{mpsc, oneshot},
+     stream,
+ };
+-#[cfg(target_os = "android")]
+-use std::os::unix::io::RawFd;
+ use std::{
+     future::Future,
+     io,
+@@ -46,17 +44,11 @@ use std::{
+     sync::{Arc, Mutex},
+     time::Duration,
+ };
+-#[cfg(target_os = "android")]
+-use talpid_error::ErrorExt;
+-#[cfg(target_os = "android")]
+-use talpid_types::android::AndroidContext;
+ use talpid_types::{
+     net::{AllowedEndpoint, Connectivity, IpAvailability, wireguard::TunnelParameters},
+     tunnel::{ErrorStateCause, ParameterGenerationError, TunnelStateTransition},
+ };
+ 
+-#[cfg(target_os = "android")]
+-use crate::connectivity_listener::ConnectivityListener;
+ 
+ const TUNNEL_STATE_MACHINE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+ 
+@@ -118,7 +110,9 @@ pub struct InitialTunnelState {
+ 
+ /// Identifiers for various network resources that should be unique to a given instance of a tunnel
+ /// state machine.
+-#[cfg(target_os = "linux")]
++// LOCAL: also used on standalone Android, which relies on the same policy routing (fwmark +
++// tunnel table) as Linux to keep the WireGuard socket out of the tunnel.
++#[cfg(any(target_os = "linux", target_os = "android"))]
+ pub struct LinuxNetworkingIdentifiers {
+     /// Firewall mark is used to mark traffic which should be able to bypass the tunnel
+     pub fwmark: u32,
+@@ -127,9 +121,11 @@ pub struct LinuxNetworkingIdentifiers {
+     pub table_id: u32,
+     /// The cgroup2 used for split tunneling.
+     /// Traffic from processes in this cgroup2 should be allowed outside the tunnel.
++    #[cfg(target_os = "linux")]
+     pub excluded_cgroup2: Option<CGroup2>,
+     /// The net_cls id of the v1 cgroup used for split tunneling.
+     /// This is used as a fallback to [`Self::excluded_cgroup2`] since old kernels don't support cgroups v2.
++    #[cfg(target_os = "linux")]
+     pub net_cls: Option<u32>,
+ }
+ 
+@@ -147,16 +143,14 @@ pub async fn spawn(
+     offline_state_listener: mpsc::UnboundedSender<Connectivity>,
+     route_manager: RouteManagerHandle,
+     #[cfg(target_os = "windows")] volume_update_rx: mpsc::UnboundedReceiver<()>,
+-    #[cfg(target_os = "android")] android_context: AndroidContext,
+-    #[cfg(target_os = "android")] connectivity_listener: ConnectivityListener,
+-    #[cfg(target_os = "linux")] linux_ids: LinuxNetworkingIdentifiers,
++    // LOCAL: standalone Android uses the Linux networking identifiers (fwmark + table id) for
++    // policy routing; there is no JVM context and no JNI connectivity listener.
++    #[cfg(any(target_os = "linux", target_os = "android"))] linux_ids: LinuxNetworkingIdentifiers,
+ ) -> Result<TunnelStateMachineHandle, Error> {
+     let (command_tx, command_rx) = mpsc::unbounded();
+     let command_tx = Arc::new(command_tx);
+ 
+     let tun_provider = TunProvider::new(
+-        #[cfg(target_os = "android")]
+-        android_context.clone(),
+         talpid_tunnel::tun_provider::blocking_config(
+             #[cfg(target_os = "windows")]
+             resource_dir.clone(),
+@@ -179,9 +173,7 @@ pub async fn spawn(
+         route_manager,
+         #[cfg(target_os = "windows")]
+         volume_update_rx,
+-        #[cfg(target_os = "android")]
+-        connectivity_listener,
+-        #[cfg(target_os = "linux")]
++        #[cfg(any(target_os = "linux", target_os = "android"))]
+         linux_ids,
+     };
+ 
+@@ -227,9 +219,6 @@ pub enum TunnelCommand {
+     Disconnect,
+     /// Block all network access unless tunnel is disconnecting or disconnected
+     Block(ErrorStateCause),
+-    /// Bypass a socket, allowing traffic to flow through outside the tunnel.
+-    #[cfg(target_os = "android")]
+-    BypassSocket(RawFd, oneshot::Sender<()>),
+     /// Set applications that are allowed to send and receive traffic outside of the tunnel.
+     #[cfg(any(target_os = "windows", target_os = "macos"))]
+     SetExcludedApps(
+@@ -356,9 +345,7 @@ struct TunnelStateMachineInitArgs<G: TunnelParametersGenerator> {
+     route_manager: RouteManagerHandle,
+     #[cfg(target_os = "windows")]
+     volume_update_rx: mpsc::UnboundedReceiver<()>,
+-    #[cfg(target_os = "android")]
+-    connectivity_listener: ConnectivityListener,
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "android"))]
+     linux_ids: LinuxNetworkingIdentifiers,
+ }
+ 
+@@ -368,8 +355,6 @@ impl TunnelStateMachine {
+     ) -> Result<Self, Error> {
+         #[cfg(target_os = "windows")]
+         let volume_update_rx = args.volume_update_rx;
+-        #[cfg(target_os = "android")]
+-        let connectivity_listener = args.connectivity_listener;
+ 
+         let runtime = tokio::runtime::Handle::current();
+ 
+@@ -380,20 +365,22 @@ impl TunnelStateMachine {
+         let split_tunnel =
+             split_tunnel::SplitTunnel::spawn(args.command_tx.clone(), args.route_manager.clone());
+ 
+-        #[cfg(target_os = "linux")]
++        #[cfg(any(target_os = "linux", target_os = "android"))]
+         let fwmark = args.linux_ids.fwmark;
+ 
+         let fw_args = FirewallArguments {
+-            #[cfg(not(target_os = "android"))]
++            // LOCAL: the Android firewall is a no-op stub, so this only records the intent.
++            initial_state: if args.settings.reset_firewall {
++                InitialFirewallState::None
++            } else {
++                InitialFirewallState::Blocked(args.settings.allowed_endpoint.clone())
++            },
++            #[cfg(any())]
+             initial_state: if args.settings.lockdown_mode.bool() || !args.settings.reset_firewall {
+                 InitialFirewallState::Blocked(args.settings.allowed_endpoint.clone())
+             } else {
+                 InitialFirewallState::None
+             },
+-            // NOTE: This really has no effect. In all honesty, we should probably remove the
+-            // firewall stub completely.
+-            #[cfg(target_os = "android")]
+-            initial_state: InitialFirewallState::None,
+             allow_lan: args.settings.allow_lan,
+             #[cfg(target_os = "linux")]
+             linux_ids: args.linux_ids,
+@@ -422,12 +409,9 @@ impl TunnelStateMachine {
+         });
+         let offline_monitor = offline::spawn_monitor(
+             offline_tx,
+-            #[cfg(not(target_os = "android"))]
+             args.route_manager.clone(),
+-            #[cfg(target_os = "linux")]
++            #[cfg(any(target_os = "linux", target_os = "android"))]
+             Some(fwmark),
+-            #[cfg(target_os = "android")]
+-            connectivity_listener,
+         )
+         .await;
+         let connectivity = offline_monitor.connectivity().await;
+@@ -706,13 +690,6 @@ impl SharedTunnelStateValues {
+         }
+     }
+ 
+-    #[cfg(target_os = "android")]
+-    pub fn bypass_socket(&mut self, fd: RawFd, tx: oneshot::Sender<()>) {
+-        if let Err(err) = self.tun_provider.lock().unwrap().bypass(&fd) {
+-            log::error!("Failed to bypass socket {}", err);
+-        }
+-        let _ = tx.send(());
+-    }
+ 
+     #[cfg(windows)]
+     pub fn exclude_paths(
+@@ -754,18 +731,13 @@ impl SharedTunnelStateValues {
+     /// the tunnel monitor to become stale, so a reconnect is needed.
+     #[cfg(target_os = "android")]
+     pub fn restart_tunnel(&self, blocking: bool) -> Result<(), talpid_tunnel::tun_provider::Error> {
+-        self.prepare_tun_config(blocking);
+-
+-        match self.tun_provider.lock().unwrap().open_tun() {
+-            Ok(_tun) => Ok(()),
+-            Err(error) => {
+-                log::error!(
+-                    "{}",
+-                    error.display_chain_with_msg("Failed to restart tunnel")
+-                );
+-                Err(error)
+-            }
+-        }
++        // LOCAL (standalone Android): with VpnService this re-created a *blocking* tun device to
++        // stop leaks in the error state. The unix `/dev/net/tun` provider has no such concept
++        // (an opened device would be closed again as soon as it is dropped), so this is a no-op.
++        log::debug!(
++            "restart_tunnel(blocking={blocking}) is a no-op on standalone Android (no firewall)"
++        );
++        Ok(())
+     }
+ }
+ 
+diff --git a/talpid-core/src/tunnel_state_machine/tunnel_monitor.rs b/talpid-core/src/tunnel_state_machine/tunnel_monitor.rs
+index 3e13f31..e3d97db 100644
+--- a/talpid-core/src/tunnel_state_machine/tunnel_monitor.rs
++++ b/talpid-core/src/tunnel_state_machine/tunnel_monitor.rs
+@@ -1,7 +1,8 @@
+ //! Abstracts over an active VPN tunnel.
+ use std::path;
+ use talpid_tunnel::TunnelArgs;
+-#[cfg(target_os = "android")]
++// VpnService always-on-VPN error mapping is disabled for standalone Android.
++#[cfg(any())]
+ use talpid_tunnel::tun_provider;
+ use talpid_types::net::{wireguard as wireguard_types, wireguard::TunnelParameters};
+ use talpid_types::tunnel::ErrorStateCause;
+@@ -37,33 +38,35 @@ impl From<Error> for ErrorStateCause {
+         match error {
+             Error::EnableIpv6 => ErrorStateCause::Ipv6Unavailable,
+ 
+-            #[cfg(target_os = "android")]
++            // VpnService always-on-VPN errors never occur on standalone Android, which opens
++            // /dev/net/tun directly with the unix tun provider.
++            #[cfg(any())]
+             Error::TunnelMonitoring(talpid_wireguard::Error::TunnelError(
+                 talpid_wireguard::TunnelError::SetupTunnelDevice(
+                     tun_provider::Error::OtherLegacyAlwaysOnVpn,
+                 ),
+             )) => ErrorStateCause::OtherLegacyAlwaysOnVpn,
+ 
+-            #[cfg(target_os = "android")]
++            #[cfg(any())]
+             Error::TunnelMonitoring(talpid_wireguard::Error::TunnelError(
+                 talpid_wireguard::TunnelError::SetupTunnelDevice(
+                     tun_provider::Error::OtherAlwaysOnApp { app_name },
+                 ),
+             )) => ErrorStateCause::OtherAlwaysOnApp { app_name },
+ 
+-            #[cfg(target_os = "android")]
++            #[cfg(any())]
+             Error::TunnelMonitoring(talpid_wireguard::Error::TunnelError(
+                 talpid_wireguard::TunnelError::SetupTunnelDevice(tun_provider::Error::NotPrepared),
+             )) => ErrorStateCause::NotPrepared,
+ 
+-            #[cfg(target_os = "android")]
++            #[cfg(any())]
+             Error::TunnelMonitoring(talpid_wireguard::Error::TunnelError(
+                 talpid_wireguard::TunnelError::SetupTunnelDevice(
+                     tun_provider::Error::InvalidDnsServers(addresses),
+                 ),
+             )) => ErrorStateCause::InvalidDnsServers(addresses),
+ 
+-            #[cfg(target_os = "android")]
++            #[cfg(any())]
+             Error::TunnelMonitoring(talpid_wireguard::Error::TunnelError(
+                 talpid_wireguard::TunnelError::SetupTunnelDevice(
+                     tun_provider::Error::InvalidIpv6Config {
+diff --git a/talpid-routing/Cargo.toml b/talpid-routing/Cargo.toml
+index df59b2e..8e7191d 100644
+--- a/talpid-routing/Cargo.toml
++++ b/talpid-routing/Cargo.toml
+@@ -17,11 +17,7 @@ tokio = { workspace = true, features = ["io-util", "net", "process", "rt-multi-t
+ [dev-dependencies]
+ tokio = { workspace = true, features = ["test-util"] }
+ 
+-[target.'cfg(target_os = "android")'.dependencies]
+-jnix = { version = "0.5.2", features = ["derive"] }
+-talpid-types.workspace = true
+-
+-[target.'cfg(target_os = "linux")'.dependencies]
++[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+ libc = "0.2"
+ netlink-packet-core = { workspace = true }
+ netlink-packet-route = { workspace = true }
+diff --git a/talpid-routing/src/lib.rs b/talpid-routing/src/lib.rs
+index 2c8660d..7b6b288 100644
+--- a/talpid-routing/src/lib.rs
++++ b/talpid-routing/src/lib.rs
+@@ -28,9 +28,6 @@ pub use imp::{
+ 
+ pub use imp::{Error, RouteManagerHandle};
+ 
+-#[cfg(target_os = "android")]
+-pub use imp::imp::Error::RoutesTimedOut as RoutesTimedOutError;
+-
+ /// Link-layer/MAC address
+ #[cfg(target_os = "macos")]
+ #[derive(Debug, Eq, PartialEq, Clone, Copy)]
+@@ -73,67 +70,56 @@ pub struct Gateway {
+ }
+ 
+ /// A network route with a specific network node, destination and an optional metric.
+-#[cfg(not(target_os = "android"))]
++// standalone Android: use the non-Android (Linux netlink) code path
+ #[derive(Debug, Hash, Eq, PartialEq, Clone)]
+ pub struct Route {
+     node: Node,
+     prefix: IpNetwork,
+     metric: Option<u32>,
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "android"))]
+     table_id: u32,
+-    #[cfg(any(target_os = "linux", target_os = "macos"))]
++    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
+     mtu: Option<u32>,
+ }
+ 
+-/// A network route with a specific network node, destination and an optional metric.
+-#[cfg(target_os = "android")]
+-#[derive(Debug, Hash, Eq, PartialEq, Clone)]
+-pub struct Route(IpNetwork);
+-
+ impl Route {
+     /// Construct a new Route
+-    #[cfg(not(target_os = "android"))]
++    // standalone Android: use the non-Android code path
+     pub fn new(node: Node, prefix: IpNetwork) -> Self {
+         Self {
+             node,
+             prefix,
+             metric: None,
+-            #[cfg(target_os = "linux")]
++            #[cfg(any(target_os = "linux", target_os = "android"))]
+             table_id: u32::from(libc::RT_TABLE_MAIN),
+-            #[cfg(any(target_os = "linux", target_os = "macos"))]
++            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
+             mtu: None,
+         }
+     }
+ 
+-    /// Construct a new Route
+-    #[cfg(target_os = "android")]
+-    pub fn new(prefix: IpNetwork) -> Self {
+-        Self(prefix)
+-    }
+-
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "android"))]
+     fn table(mut self, new_id: u32) -> Self {
+         self.table_id = new_id;
+         self
+     }
+ 
+     /// Returns the network node of the route.
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "android"))]
+     pub fn get_node(&self) -> &Node {
+         &self.node
+     }
+ }
+ 
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "android"))]
+ impl fmt::Display for Route {
+     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+         write!(f, "{} via {}", self.prefix, self.node)?;
+         if let Some(metric) = &self.metric {
+             write!(f, " metric {}", *metric)?;
+         }
+-        #[cfg(target_os = "linux")]
++        #[cfg(any(target_os = "linux", target_os = "android"))]
+         write!(f, " table {}", self.table_id)?;
+-        #[cfg(target_os = "linux")]
++        #[cfg(any(target_os = "linux", target_os = "android"))]
+         if let Some(mtu) = self.mtu {
+             write!(f, " mtu {mtu}")?;
+         }
+@@ -141,58 +127,46 @@ impl fmt::Display for Route {
+     }
+ }
+ 
+-#[cfg(target_os = "android")]
+-impl From<&talpid_types::android::RouteInfo> for Route {
+-    fn from(route_info: &talpid_types::android::RouteInfo) -> Self {
+-        let network = IpNetwork::new(
+-            route_info.destination.address,
+-            route_info.destination.prefix_length as u8,
+-        )
+-        .unwrap();
+-        Self::new(network)
+-    }
+-}
+-
+ /// A network route that should be applied by the route manager.
+ /// It can either be routed through a specific network node or it can be routed through the current
+ /// default route.
+-#[cfg(not(target_os = "android"))]
++// standalone Android: use the non-Android (Linux netlink) code path
+ #[derive(Debug, Hash, Eq, PartialEq, Clone)]
+ pub struct RequiredRoute {
+     /// Route's prefix
+     pub prefix: IpNetwork,
+     node: NetNode,
+     /// Specifies whether the route should be added to the main routing table or not.
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "android"))]
+     main_table: bool,
+     /// Specifies route MTU
+-    #[cfg(any(target_os = "linux", target_os = "macos"))]
++    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
+     mtu: Option<u16>,
+ }
+ 
+-#[cfg(not(target_os = "android"))]
++// standalone Android: use the non-Android (Linux netlink) code path
+ impl RequiredRoute {
+     /// Constructs a new required route.
+     pub fn new(prefix: IpNetwork, node: impl Into<NetNode>) -> Self {
+         Self {
+             node: node.into(),
+             prefix,
+-            #[cfg(target_os = "linux")]
++            #[cfg(any(target_os = "linux", target_os = "android"))]
+             main_table: true,
+-            #[cfg(any(target_os = "linux", target_os = "macos"))]
++            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
+             mtu: None,
+         }
+     }
+ 
+     /// Sets the routing table ID of the route.
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "android"))]
+     pub fn use_main_table(mut self, main_table: bool) -> Self {
+         self.main_table = main_table;
+         self
+     }
+ 
+     /// Set route MTU to the given value.
+-    #[cfg(any(target_os = "linux", target_os = "macos"))]
++    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
+     pub fn with_mtu(mut self, mtu: u16) -> Self {
+         self.mtu = Some(mtu);
+         self
+@@ -208,7 +182,7 @@ pub enum NetNode {
+     RealNode(Node),
+     /// A default node is a symbolic node that will resolve to the network node used in the current
+     /// most preferable default route
+-    #[cfg(not(target_os = "linux"))]
++    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+     DefaultNode,
+ }
+ 
+diff --git a/talpid-routing/src/unix/mod.rs b/talpid-routing/src/unix/mod.rs
+index ea7d795..a74985c 100644
+--- a/talpid-routing/src/unix/mod.rs
++++ b/talpid-routing/src/unix/mod.rs
+@@ -1,9 +1,9 @@
+ #[cfg(target_os = "macos")]
+ pub use crate::{Gateway, imp::imp::DefaultRoute};
+ 
+-#[cfg(any(target_os = "linux", target_os = "macos"))]
++#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
+ use super::RequiredRoute;
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "android"))]
+ use super::Route;
+ 
+ use futures::channel::{
+@@ -11,18 +11,16 @@ use futures::channel::{
+     oneshot,
+ };
+ use std::sync::Arc;
+-#[cfg(target_os = "android")]
+-use talpid_types::android::AndroidContext;
+ 
+-#[cfg(any(target_os = "linux", target_os = "macos"))]
++#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
+ use futures::stream::Stream;
+-#[cfg(any(target_os = "linux", target_os = "macos"))]
++#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
+ use std::collections::HashSet;
+ 
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "android"))]
+ use std::net::IpAddr;
+ 
+-#[cfg(any(target_os = "linux", target_os = "macos"))]
++#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
+ use ipnetwork::IpNetwork;
+ 
+ #[expect(clippy::module_inception)]
+@@ -31,18 +29,17 @@ use ipnetwork::IpNetwork;
+ pub mod imp;
+ 
+ #[expect(clippy::module_inception)]
+-#[cfg(target_os = "linux")]
++// Standalone Android (root daemon) uses the Linux netlink implementation.
++#[cfg(any(target_os = "linux", target_os = "android"))]
+ #[path = "linux.rs"]
+ mod imp;
+ 
+ #[expect(clippy::module_inception)]
+-#[cfg(target_os = "android")]
++#[cfg(any())] // standalone Android: JNI/VpnService impl disabled
+ #[path = "android.rs"]
+ pub mod imp;
+ 
+-#[cfg(target_os = "android")]
+-use crate::Route;
+-#[cfg(any(target_os = "macos", target_os = "linux"))]
++#[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
+ pub use imp::Error as PlatformError;
+ 
+ /// Errors that can be encountered whilst interacting with a [RouteManagerHandle].
+@@ -79,11 +76,11 @@ impl Error {
+ }
+ 
+ /// Represents a firewall mark.
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "android"))]
+ type Fwmark = u32;
+ 
+ /// Commands for the underlying route manager object.
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "android"))]
+ #[derive(Debug)]
+ pub(crate) enum RouteManagerCommand {
+     AddRoutes(
+@@ -105,14 +102,6 @@ pub(crate) enum RouteManagerCommand {
+ }
+ 
+ /// Commands for the underlying route manager object.
+-#[cfg(target_os = "android")]
+-#[derive(Debug)]
+-pub(crate) enum RouteManagerCommand {
+-    ClearRouteCache(oneshot::Sender<()>),
+-    WaitForRoutes(oneshot::Sender<()>, Vec<Route>),
+-    Shutdown(oneshot::Sender<()>),
+-}
+-
+ /// Commands for the underlying route manager object.
+ #[cfg(target_os = "macos")]
+ #[derive(Debug)]
+@@ -155,7 +144,7 @@ pub enum DefaultRouteEvent {
+     RemovedV6,
+ }
+ 
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "android"))]
+ #[derive(Debug, Clone)]
+ pub enum CallbackMessage {
+     NewRoute(Route),
+@@ -173,21 +162,20 @@ pub struct RouteManagerHandle {
+ impl RouteManagerHandle {
+     /// Construct a route manager.
+     pub async fn spawn(
+-        #[cfg(target_os = "linux")] fwmark: u32,
+-        #[cfg(target_os = "linux")] table_id: u32,
+-        #[cfg(target_os = "android")] android_context: AndroidContext,
++        #[cfg(any(target_os = "linux", target_os = "android"))] fwmark: u32,
++        #[cfg(any(target_os = "linux", target_os = "android"))] table_id: u32,
+     ) -> Result<Self, Error> {
+         let (manage_tx, manage_rx) = mpsc::unbounded();
+         let manage_tx = Arc::new(manage_tx);
+         let manager = imp::RouteManagerImpl::new(
+-            #[cfg(target_os = "linux")]
+-            fwmark,
+-            #[cfg(target_os = "linux")]
++            // NOTE(local): passed as (table_id, fwmark), matching `RouteManagerImpl::new`.
++            // Upstream passes them in the opposite order; harmless since both constants are equal.
++            #[cfg(any(target_os = "linux", target_os = "android"))]
+             table_id,
++            #[cfg(any(target_os = "linux", target_os = "android"))]
++            fwmark,
+             #[cfg(target_os = "macos")]
+             Arc::downgrade(&manage_tx),
+-            #[cfg(target_os = "android")]
+-            android_context,
+         )
+         .await?;
+         tokio::spawn(manager.run(manage_rx));
+@@ -205,7 +193,7 @@ impl RouteManagerHandle {
+     }
+ 
+     /// Applies the given routes until they are cleared
+-    #[cfg(not(target_os = "android"))]
++    // standalone Android: use the non-Android code path
+     pub async fn add_routes(&self, routes: HashSet<RequiredRoute>) -> Result<(), Error> {
+         let (result_tx, result_rx) = oneshot::channel();
+         self.tx
+@@ -222,27 +210,8 @@ impl RouteManagerHandle {
+     ///
+     /// This function is guaranteed to *not* wait for longer than 2 seconds.
+     /// Please, see the implementation of this function for further details.
+-    #[cfg(target_os = "android")]
+-    pub async fn wait_for_routes(&self, expect_routes: Vec<Route>) -> Result<(), Error> {
+-        use std::time::Duration;
+-        use tokio::time::timeout;
+-        /// Maximum time to wait for routes to come up. The expected mean time is low (~200 ms), but
+-        /// we add some additional margin to give some slack to slower hardware primarily.
+-        const WAIT_FOR_ROUTES_TIMEOUT: Duration = Duration::from_secs(2);
+-
+-        let (result_tx, result_rx) = oneshot::channel();
+-        self.tx
+-            .unbounded_send(RouteManagerCommand::WaitForRoutes(result_tx, expect_routes))
+-            .map_err(|_| Error::RouteManagerDown)?;
+-
+-        timeout(WAIT_FOR_ROUTES_TIMEOUT, result_rx)
+-            .await
+-            .map_err(|_error| Error::PlatformError(imp::Error::RoutesTimedOut))?
+-            .map_err(|_| Error::ManagerChannelDown)
+-    }
+-
+     /// Removes all routes previously applied in [`RouteManagerHandle::add_routes`].
+-    #[cfg(not(target_os = "android"))]
++    // standalone Android: use the non-Android code path
+     pub fn clear_routes(&self) -> Result<(), Error> {
+         self.tx
+             .unbounded_send(RouteManagerCommand::ClearRoutes)
+@@ -260,29 +229,11 @@ impl RouteManagerHandle {
+ 
+     /// (Linux) This is a no-op, since no routes are applied per destination. Policy based
+     /// routing is used to keep traffic outside of the tunnel instead.
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "android"))]
+     pub fn remove_routes(&self, _destinations: HashSet<IpNetwork>) -> Result<(), Error> {
+         Ok(())
+     }
+ 
+-    /// (Android) This is a noop since we don't directly control the routes on Android.
+-    #[cfg(target_os = "android")]
+-    pub fn clear_routes(&self) -> Result<(), Error> {
+-        log::debug!("RouteManagerHandle::clear_routes is a no-op");
+-        Ok(())
+-    }
+-
+-    /// (Android) Clear the cached routes
+-    #[cfg(target_os = "android")]
+-    pub async fn clear_route_cache(&self) -> Result<(), Error> {
+-        let (result_tx, result_rx) = oneshot::channel();
+-        self.tx
+-            .unbounded_send(RouteManagerCommand::ClearRouteCache(result_tx))
+-            .map_err(|_| Error::RouteManagerDown)?;
+-        let _ = result_rx.await;
+-        Ok(())
+-    }
+-
+     /// Listen for non-tunnel default route changes.
+     #[cfg(target_os = "macos")]
+     pub async fn default_route_listener(
+@@ -338,7 +289,7 @@ impl RouteManagerHandle {
+     }
+ 
+     /// Ensure that packets are routed using the correct tables.
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "android"))]
+     pub async fn create_routing_rules(&self, enable_ipv6: bool) -> Result<(), Error> {
+         let (response_tx, response_rx) = oneshot::channel();
+         self.tx
+@@ -354,7 +305,7 @@ impl RouteManagerHandle {
+     }
+ 
+     /// Remove any routing rules created by [Self::create_routing_rules].
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "android"))]
+     pub async fn clear_routing_rules(&self) -> Result<(), Error> {
+         let (response_tx, response_rx) = oneshot::channel();
+         self.tx
+@@ -367,7 +318,7 @@ impl RouteManagerHandle {
+     }
+ 
+     /// Listen for route changes.
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "android"))]
+     pub async fn change_listener(
+         &self,
+     ) -> Result<impl Stream<Item = CallbackMessage> + use<>, Error> {
+@@ -379,7 +330,7 @@ impl RouteManagerHandle {
+     }
+ 
+     /// Listen for route changes.
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "android"))]
+     pub async fn get_destination_route(
+         &self,
+         destination: IpAddr,
+@@ -410,7 +361,7 @@ impl RouteManagerHandle {
+     /// ip route get 127.0.0.1 | grep -o 'dev [a-z]*' # outputs "dev lo"
+     /// ip link show dev lo    | grep -o 'mtu [0-9]*' # outputs "mtu 65536"
+     /// ```
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "android"))]
+     pub async fn get_mtu_for_route(&self, ip: IpAddr) -> Result<u16, Error> {
+         let (response_tx, response_rx) = oneshot::channel();
+         self.tx
+diff --git a/talpid-tunnel/Cargo.toml b/talpid-tunnel/Cargo.toml
+index 702f1e5..2ce366a 100644
+--- a/talpid-tunnel/Cargo.toml
++++ b/talpid-tunnel/Cargo.toml
+@@ -16,14 +16,14 @@ talpid-types.workspace = true
+ thiserror = { workspace = true }
+ tokio = { workspace = true, features = ["fs", "process", "rt-multi-thread"] }
+ 
+-[target.'cfg(not(target_os = "android"))'.dependencies]
++[target.'cfg(any(target_os = "linux", target_os = "macos", not(target_os = "windows")))'.dependencies]
+ tun = { workspace = true }
+ 
+ [target.'cfg(target_os = "android")'.dependencies]
+ jnix = { version = "0.5.1", features = ["derive"] }
+ talpid-error.workspace = true
+ 
+-[target.'cfg(target_os = "linux")'.dependencies]
++[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+ netlink-packet-core.workspace = true
+ netlink-packet-route.workspace = true
+ netlink-sys.workspace = true
+diff --git a/talpid-tunnel/src/tun_provider/mod.rs b/talpid-tunnel/src/tun_provider/mod.rs
+index 498234b..ef70bb6 100644
+--- a/talpid-tunnel/src/tun_provider/mod.rs
++++ b/talpid-tunnel/src/tun_provider/mod.rs
+@@ -1,11 +1,11 @@
+-#[cfg(target_os = "android")]
++#[cfg(any())]
+ use crate::tun_provider::imp::VpnServiceConfig;
+ use cfg_if::cfg_if;
+ use ipnetwork::{IpNetwork, Ipv4Network, Ipv6Network};
+ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+ 
+ cfg_if! {
+-    if #[cfg(target_os = "android")] {
++    if #[cfg(any())] {
+         #[path = "android/mod.rs"]
+         mod imp;
+         use self::imp::{AndroidTunProvider, VpnServiceTun};
+@@ -13,7 +13,7 @@ cfg_if! {
+ 
+         pub type Tun = VpnServiceTun;
+         pub type TunProvider = AndroidTunProvider;
+-    } else if #[cfg(all(unix, not(target_os = "android")))] {
++    } else if #[cfg(all(unix, not(target_os = "windows")))] {
+         #[path = "unix.rs"]
+         mod imp;
+         use self::imp::{UnixTun, UnixTunProvider};
+@@ -42,11 +42,11 @@ cfg_if! {
+ #[derive(Clone, Debug, Eq, PartialEq)]
+ pub struct TunConfig {
+     /// Interface name to use.
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "android"))]
+     pub name: Option<String>,
+ 
+     /// Whether to enable the packet_information option on the tun device.
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "android"))]
+     pub packet_information: bool,
+ 
+     /// IP addresses for the tunnel interface.
+@@ -96,13 +96,8 @@ impl TunConfig {
+     }
+ 
+     /// Routes to configure for the tunnel.
+-    #[cfg(target_os = "android")]
+     pub fn real_routes(&self) -> Vec<IpNetwork> {
+-        VpnServiceConfig::new(self.clone())
+-            .routes
+-            .iter()
+-            .map(IpNetwork::from)
+-            .collect()
++        self.routes.clone()
+     }
+ 
+     /// Applies the blocking config to the current tunnel config
+@@ -134,9 +129,9 @@ pub fn blocking_config(
+     #[cfg(target_os = "windows")] resource_dir: std::path::PathBuf,
+ ) -> TunConfig {
+     TunConfig {
+-        #[cfg(target_os = "linux")]
++        #[cfg(any(target_os = "linux", target_os = "android"))]
+         name: None,
+-        #[cfg(target_os = "linux")]
++        #[cfg(any(target_os = "linux", target_os = "android"))]
+         packet_information: false,
+         addresses: vec![
+             IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+diff --git a/talpid-tunnel/src/tun_provider/unix.rs b/talpid-tunnel/src/tun_provider/unix.rs
+index 858bd55..6ac3c21 100644
+--- a/talpid-tunnel/src/tun_provider/unix.rs
++++ b/talpid-tunnel/src/tun_provider/unix.rs
+@@ -9,7 +9,7 @@ use tun::{AbstractDevice, AsyncDevice};
+ 
+ use crate::tun_provider::TunConfig;
+ 
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "android"))]
+ mod netlink;
+ 
+ /// Errors that can occur while setting up a tunnel device.
+@@ -34,7 +34,7 @@ pub enum Error {
+     },
+ 
+     /// Failed to get device index
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "android"))]
+     #[error("Failed to get tunnel device index")]
+     GetDeviceIndex(#[source] tun::Error),
+ 
+@@ -177,6 +177,12 @@ impl AsRawFd for TunnelDevice {
+     }
+ }
+ 
++impl std::os::fd::AsFd for TunnelDevice {
++    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
++        unsafe { std::os::fd::BorrowedFd::borrow_raw(self.dev.as_raw_fd()) }
++    }
++}
++
+ impl TunnelDevice {
+     pub(crate) fn set_ip(&mut self, ip: IpAddr) -> Result<(), Error> {
+         match ip {
+@@ -204,7 +210,7 @@ impl TunnelDevice {
+                 }
+             }
+ 
+-            #[cfg(target_os = "linux")]
++            #[cfg(any(target_os = "linux", target_os = "android"))]
+             IpAddr::V6(ipv6) => {
+                 let index = self.dev.tun_index().map_err(Error::GetDeviceIndex)?;
+                 netlink::add_ipv6_address(index as u32, ipv6).map_err(Error::SetIpv6)?;
+diff --git a/talpid-types/src/net/wireguard/mod.rs b/talpid-types/src/net/wireguard/mod.rs
+index 0cb7fd9..05ac5a4 100644
+--- a/talpid-types/src/net/wireguard/mod.rs
++++ b/talpid-types/src/net/wireguard/mod.rs
+@@ -84,7 +84,7 @@ pub struct ConnectionConfig {
+     /// Networks to route into the tunnel. If not set, this is the union of peers' allowed IPs.
+     #[serde(default)]
+     pub routes: Option<Vec<IpNetwork>>,
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "android"))]
+     pub fwmark: Option<u32>,
+ }
+ 
+diff --git a/talpid-wireguard/src/config.rs b/talpid-wireguard/src/config.rs
+index 11bf0ef..a6fd182 100644
+--- a/talpid-wireguard/src/config.rs
++++ b/talpid-wireguard/src/config.rs
+@@ -4,7 +4,7 @@ use talpid_types::net::{GenericTunnelOptions, obfuscation::Obfuscators, wireguar
+ use tunnel_obfuscation::multiplexer::Transport;
+ 
+ /// Name to use for the tunnel device
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "android"))]
+ pub(crate) const MULLVAD_INTERFACE_NAME: &str = "wg0-mullvad";
+ 
+ /// Config required to set up a single WireGuard tunnel
+@@ -24,10 +24,10 @@ pub struct Config {
+     pub mtu: u16,
+     /// Firewall mark
+     // TODO: Should this be optional? Should it even be configurable?
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "android"))]
+     pub fwmark: Option<u32>,
+     /// Enable IPv6 routing rules
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "android"))]
+     pub enable_ipv6: bool,
+     /// Obfuscator config to be used for reaching the relay.
+     pub obfuscator_config: Option<Obfuscators>,
+@@ -108,9 +108,9 @@ impl Config {
+             ipv4_gateway: connection.ipv4_gateway,
+             ipv6_gateway,
+             mtu,
+-            #[cfg(target_os = "linux")]
++            #[cfg(any(target_os = "linux", target_os = "android"))]
+             fwmark: connection.fwmark,
+-            #[cfg(target_os = "linux")]
++            #[cfg(any(target_os = "linux", target_os = "android"))]
+             enable_ipv6: generic_options.enable_ipv6,
+             obfuscator_config: obfuscator_config.to_owned(),
+             obfuscation_mtu,
+diff --git a/talpid-wireguard/src/connectivity/check.rs b/talpid-wireguard/src/connectivity/check.rs
+index cebb7a2..21582ea 100644
+--- a/talpid-wireguard/src/connectivity/check.rs
++++ b/talpid-wireguard/src/connectivity/check.rs
+@@ -108,7 +108,7 @@ pub fn establish_timeout(retry_attempt: u32) -> Duration {
+ impl Check {
+     pub fn new(
+         addr: Ipv4Addr,
+-        #[cfg(any(target_os = "macos", target_os = "linux"))] interface: String,
++        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))] interface: String,
+         retry_attempt: u32,
+         cancel_receiver: CancelReceiver,
+     ) -> Result<Check, Error> {
+@@ -117,7 +117,7 @@ impl Check {
+             conn_state: ConnState::new(Instant::now(), Default::default()),
+             ping_state: PingState::new(
+                 addr,
+-                #[cfg(any(target_os = "macos", target_os = "linux"))]
++                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
+                 interface,
+             )?,
+             retry_attempt,
+@@ -307,11 +307,11 @@ pub(super) struct PingState {
+ impl PingState {
+     pub(super) fn new(
+         addr: Ipv4Addr,
+-        #[cfg(any(target_os = "macos", target_os = "linux"))] interface: String,
++        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))] interface: String,
+     ) -> Result<Self, Error> {
+         let pinger = pinger::new_pinger(
+             addr,
+-            #[cfg(any(target_os = "macos", target_os = "linux"))]
++            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
+             interface,
+         )
+         .map_err(Error::PingError)?;
+diff --git a/talpid-wireguard/src/connectivity/pinger/icmp.rs b/talpid-wireguard/src/connectivity/pinger/icmp.rs
+index 83f5712..2e7fcd0 100644
+--- a/talpid-wireguard/src/connectivity/pinger/icmp.rs
++++ b/talpid-wireguard/src/connectivity/pinger/icmp.rs
+@@ -60,7 +60,7 @@ impl Pinger {
+     /// Creates a new `Pinger`.
+     pub fn new(
+         addr: Ipv4Addr,
+-        #[cfg(any(target_os = "linux", target_os = "macos"))] interface_name: String,
++        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))] interface_name: String,
+     ) -> Result<Self> {
+         let addr = SocketAddr::new(addr.into(), 0);
+         let sock = Socket::new(
+@@ -75,7 +75,7 @@ impl Pinger {
+         .map_err(Error::Open)?;
+         sock.set_nonblocking(true).map_err(Error::Open)?;
+ 
+-        #[cfg(target_os = "linux")]
++        #[cfg(any(target_os = "linux", target_os = "android"))]
+         sock.bind_device(Some(interface_name.as_bytes()))
+             .map_err(Error::SocketOp)?;
+ 
+diff --git a/talpid-wireguard/src/connectivity/pinger/mod.rs b/talpid-wireguard/src/connectivity/pinger/mod.rs
+index b6e4594..b6b2c88 100644
+--- a/talpid-wireguard/src/connectivity/pinger/mod.rs
++++ b/talpid-wireguard/src/connectivity/pinger/mod.rs
+@@ -14,11 +14,11 @@ pub trait Pinger: Send {
+ /// Create a new pinger
+ pub fn new_pinger(
+     addr: std::net::Ipv4Addr,
+-    #[cfg(any(target_os = "linux", target_os = "macos"))] interface_name: String,
++    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))] interface_name: String,
+ ) -> Result<Box<dyn Pinger>, Error> {
+     Ok(Box::new(icmp::Pinger::new(
+         addr,
+-        #[cfg(any(target_os = "linux", target_os = "macos"))]
++        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
+         interface_name,
+     )?))
+ }
+diff --git a/talpid-wireguard/src/gotatun/mod.rs b/talpid-wireguard/src/gotatun/mod.rs
+index b804f4d..cd5bc0a 100644
+--- a/talpid-wireguard/src/gotatun/mod.rs
++++ b/talpid-wireguard/src/gotatun/mod.rs
+@@ -15,9 +15,9 @@ use gotatun::{
+     udp::channel::{UdpChannelFactory, new_udp_tun_channel},
+     x25519::StaticSecret,
+ };
+-#[cfg(not(target_os = "android"))]
+ use ipnetwork::IpNetwork;
+-#[cfg(target_os = "android")]
++// VpnService fd-dup path is disabled for standalone Android (direct /dev/net/tun).
++#[cfg(any())]
+ use std::os::fd::IntoRawFd;
+ use std::{
+     net::{IpAddr, Ipv4Addr, Ipv6Addr},
+@@ -248,18 +248,8 @@ impl Devices {
+ pub struct OpenedTun {
+     device: AsyncDevice,
+     interface_name: String,
+-    #[cfg(target_os = "android")]
+-    is_new: bool,
+ }
+ 
+-impl OpenedTun {
+-    /// Whether the tunnel device was created, rather than reused. Android applies the routes of a
+-    /// new tunnel device asynchronously.
+-    #[cfg(target_os = "android")]
+-    pub fn is_new(&self) -> bool {
+-        self.is_new
+-    }
+-}
+ 
+ /// Open the tunnel device for a GotaTun tunnel.
+ pub fn open_tun(
+@@ -268,7 +258,6 @@ pub fn open_tun(
+ ) -> super::Result<OpenedTun> {
+     log::trace!("calling get_tunnel_for_userspace");
+ 
+-    #[cfg(not(target_os = "android"))]
+     {
+         let tun = get_tunnel_for_userspace(tun_provider, config, config.get_tunnel_destinations())?;
+         #[cfg(unix)]
+@@ -283,7 +272,7 @@ pub fn open_tun(
+         })
+     }
+ 
+-    #[cfg(target_os = "android")]
++    #[cfg(any())]
+     {
+         let (tun, fd) = get_tunnel_for_userspace(tun_provider, config)?;
+ 
+@@ -343,7 +332,6 @@ pub async fn start_gotatun(
+ }
+ 
+ /// Open a tunnel device and start a GotaTun tunnel on it.
+-#[cfg(not(target_os = "android"))]
+ pub async fn open_gotatun_tunnel(
+     config: &Config,
+     daita: Option<&DaitaSettings>,
+@@ -373,7 +361,7 @@ async fn configure_entry_device(
+             device.clear_peers();
+             device.set_private_key(private_key).await;
+             device.add_peer(entry_peer);
+-            #[cfg(target_os = "linux")]
++            #[cfg(any(target_os = "linux", target_os = "android"))]
+             if let Some(fwmark) = config.fwmark {
+                 device.set_fwmark(fwmark)?;
+             }
+@@ -617,7 +605,7 @@ fn get_tunnel_for_userspace(
+         .map_err(TunnelError::SetupTunnelDevice)
+ }
+ 
+-#[cfg(all(not(target_os = "android"), unix))]
++#[cfg(unix)]
+ fn get_tunnel_for_userspace(
+     tun_provider: Arc<Mutex<TunProvider>>,
+     config: &Config,
+@@ -626,7 +614,7 @@ fn get_tunnel_for_userspace(
+     let mut tun_provider = tun_provider.lock().unwrap();
+ 
+     let tun_config = tun_provider.config_mut();
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "android"))]
+     {
+         tun_config.name = Some(crate::config::MULLVAD_INTERFACE_NAME.to_string());
+         tun_config.packet_information = false;
+@@ -642,7 +630,8 @@ fn get_tunnel_for_userspace(
+         .map_err(TunnelError::SetupTunnelDevice)
+ }
+ 
+-#[cfg(target_os = "android")]
++// VpnService fd-dup path is disabled for standalone Android (direct /dev/net/tun).
++#[cfg(any())]
+ pub fn get_tunnel_for_userspace(
+     tun_provider: Arc<Mutex<TunProvider>>,
+     config: &Config,
+diff --git a/talpid-wireguard/src/lib.rs b/talpid-wireguard/src/lib.rs
+index e3f1317..3050e77 100644
+--- a/talpid-wireguard/src/lib.rs
++++ b/talpid-wireguard/src/lib.rs
+@@ -17,7 +17,7 @@ use std::{
+     sync::{Arc, mpsc as sync_mpsc, mpsc::Sender},
+     time::Duration,
+ };
+-#[cfg(not(target_os = "android"))]
++// standalone Android: use the non-Android code path
+ use talpid_routing::{self, RequiredRoute};
+ use talpid_tunnel::{
+     EventHook, IPV4_HEADER_SIZE, IPV6_HEADER_SIZE, TunnelArgs, TunnelEvent, TunnelMetadata,
+@@ -48,7 +48,7 @@ pub(crate) mod wireguard_kernel;
+ #[cfg(windows)]
+ mod wireguard_nt;
+ 
+-#[cfg(not(target_os = "android"))]
++// standalone Android: use the non-Android code path
+ mod mtu_detection;
+ 
+ type TunnelType = Box<dyn Tunnel>;
+@@ -104,7 +104,7 @@ impl Error {
+ 
+             Error::SetupRoutingError(error) => error.is_recoverable(),
+ 
+-            #[cfg(target_os = "android")]
++            #[cfg(any())]
+             Error::TunnelError(TunnelError::BypassError(_)) => true,
+ 
+             #[cfg(windows)]
+@@ -137,7 +137,7 @@ pub struct WireguardMonitor {
+     pinger_stop_sender: connectivity::CancelToken,
+ }
+ 
+-#[cfg(not(target_os = "android"))]
++// standalone Android: use the non-Android code path
+ /// Overrides the preference for the kernel module for WireGuard.
+ static FORCE_USERSPACE_WIREGUARD: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+     std::env::var("TALPID_FORCE_USERSPACE_WIREGUARD")
+@@ -145,7 +145,7 @@ static FORCE_USERSPACE_WIREGUARD: std::sync::LazyLock<bool> = std::sync::LazyLoc
+         .unwrap_or(false)
+ });
+ 
+-#[cfg(not(target_os = "android"))]
++// standalone Android: use the non-Android code path
+ /// Force the use of the kernel module for WireGuard. Causes a panic if features that require
+ /// userspace wireguard (i.e. GotaTun) are enabled, such as DAITA or any obfuscation.
+ static FORCE_KERNEL_WIREGUARD: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+@@ -161,15 +161,17 @@ const INGRESS_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+ 
+ impl WireguardMonitor {
+     /// Starts a WireGuard tunnel with the given config
+-    #[cfg(not(target_os = "android"))]
++    // standalone Android: use the non-Android code path
+     pub fn start(
+         params: &TunnelParameters,
+         args: TunnelArgs<'_>,
+         _log_path: Option<&Path>,
+     ) -> Result<WireguardMonitor> {
+         // GotaTun applies every obfuscation method itself, so obfuscation requires it.
+-        let userspace_wireguard =
+-            params.use_userspace_wg() || params.obfuscation.is_some() || *FORCE_USERSPACE_WIREGUARD;
++        let userspace_wireguard = cfg!(any(target_os = "android", target_os = "macos"))
++            || params.use_userspace_wg()
++            || params.obfuscation.is_some()
++            || *FORCE_USERSPACE_WIREGUARD;
+         assert!(
+             !(*FORCE_KERNEL_WIREGUARD && userspace_wireguard),
+             "Cannot force kernel WireGuard when userspace is required (DAITA, obfuscation, etc.)"
+@@ -186,7 +188,7 @@ impl WireguardMonitor {
+         let (close_obfs_sender, close_obfs_listener) = sync_mpsc::channel();
+ 
+         let bypass = obfuscation::create_socket_bypass(
+-            #[cfg(target_os = "linux")]
++            #[cfg(any(target_os = "linux", target_os = "android"))]
+             &config,
+         );
+ 
+@@ -222,7 +224,9 @@ impl WireguardMonitor {
+         #[cfg(target_os = "windows")]
+         let resource_dir = args.resource_dir.to_owned();
+         let log_path = _log_path.map(Path::to_owned);
+-        let detect_mtu = params.options.mtu.is_none();
++        // Standalone Android: MTU auto-detection relies on platform-specific helpers, so keep
++        // the MTU derived from the physical route instead.
++        let detect_mtu = params.options.mtu.is_none() && !cfg!(target_os = "android");
+         let params = params.clone();
+         let tunnel_fut = async move {
+             let tunnel = moved_tunnel;
+@@ -290,7 +294,7 @@ impl WireguardMonitor {
+                 .await;
+ 
+             // Add non-default routes before establishing the tunnel.
+-            #[cfg(target_os = "linux")]
++            #[cfg(any(target_os = "linux", target_os = "android"))]
+             args.route_manager
+                 .create_routing_rules(config.enable_ipv6)
+                 .await
+@@ -310,7 +314,7 @@ impl WireguardMonitor {
+ 
+             let mut connectivity_monitor = connectivity::Check::new(
+                 gateway,
+-                #[cfg(any(target_os = "macos", target_os = "linux"))]
++                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
+                 metadata.interface.clone(),
+                 args.retry_attempt,
+                 cancel_receiver,
+@@ -430,7 +434,7 @@ impl WireguardMonitor {
+     ///   asynchronously, so they are waited for before the connectivity check.
+     /// - The tunnel device is opened before ephemeral peers are negotiated, since it keeps traffic
+     ///   from leaking while connecting.
+-    #[cfg(target_os = "android")]
++    #[cfg(any())]
+     pub fn start(
+         params: &TunnelParameters,
+         args: TunnelArgs<'_>,
+@@ -452,7 +456,7 @@ impl WireguardMonitor {
+         let (close_obfs_sender, close_obfs_listener) = sync_mpsc::channel();
+ 
+         let bypass = obfuscation::create_socket_bypass(
+-            #[cfg(target_os = "linux")]
++            #[cfg(any(target_os = "linux", target_os = "android"))]
+             &config,
+             args.tun_provider.clone(),
+         );
+@@ -709,7 +713,7 @@ impl WireguardMonitor {
+         Ok((tunnel, metadata))
+     }
+ 
+-    #[cfg(target_os = "macos")]
++    #[cfg(any(target_os = "macos", target_os = "android"))]
+     #[expect(clippy::too_many_arguments)]
+     fn open_tunnel(
+         runtime: tokio::runtime::Handle,
+@@ -736,6 +740,7 @@ impl WireguardMonitor {
+         Ok((tunnel, metadata))
+     }
+ 
++    // Standalone Android has no kernel WireGuard / NetworkManager: use the userspace-only variant.
+     #[cfg(target_os = "linux")]
+     #[expect(clippy::too_many_arguments)]
+     fn open_tunnel(
+@@ -848,12 +853,16 @@ impl WireguardMonitor {
+     }
+ 
+     /// Returns the route to the peer endpoint (through the physical interface), if one is needed.
+-    #[cfg_attr(target_os = "linux", expect(unused_variables))]
+-    #[cfg(not(target_os = "android"))]
++    #[cfg_attr(
++        any(target_os = "linux", target_os = "android"),
++        expect(unused_variables)
++    )]
++    // standalone Android: use the non-Android code path
+     fn get_endpoint_route(endpoint: IpAddr) -> Option<RequiredRoute> {
+         cfg_select! {
+             // No need due to policy based routing.
+             target_os = "linux" => None,
++            target_os = "android" => None,
+             not(target_os = "linux") => Some(RequiredRoute::new(
+                 ipnetwork::IpNetwork::from(endpoint),
+                 talpid_routing::NetNode::DefaultNode,
+@@ -862,7 +871,7 @@ impl WireguardMonitor {
+     }
+ 
+     #[cfg_attr(not(target_os = "windows"), expect(unused_variables))]
+-    #[cfg(not(target_os = "android"))]
++    // standalone Android: use the non-Android code path
+     fn get_tunnel_nodes(
+         iface_name: &str,
+         config: &Config,
+@@ -886,12 +895,12 @@ impl WireguardMonitor {
+     }
+ 
+     /// Return routes for all allowed IPs, as well as the gateway, except 0.0.0.0/0.
+-    #[cfg(not(target_os = "android"))]
++    // standalone Android: use the non-Android code path
+     fn get_pre_tunnel_routes<'a>(
+         iface_name: &str,
+         config: &'a Config,
+         #[cfg_attr(
+-            not(any(target_os = "linux", target_os = "macos")),
++            not(any(target_os = "linux", target_os = "macos", target_os = "android")),
+             expect(unused_variables)
+         )]
+         userspace_wireguard: bool,
+@@ -912,7 +921,7 @@ impl WireguardMonitor {
+         // e.g. utun4 and utun4
+         let (node_v4, node_v6) = Self::get_tunnel_nodes(iface_name, config);
+ 
+-        #[cfg(any(target_os = "linux", target_os = "macos"))]
++        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
+         let gateway_routes = gateway_routes.map(move |route| {
+             Self::apply_route_mtu_for_multihop(route, config, userspace_wireguard)
+         });
+@@ -932,12 +941,12 @@ impl WireguardMonitor {
+     }
+ 
+     /// Return any 0.0.0.0/0 routes specified by the allowed IPs.
+-    #[cfg(not(target_os = "android"))]
++    // standalone Android: use the non-Android code path
+     fn get_post_tunnel_routes<'a>(
+         iface_name: &str,
+         config: &'a Config,
+         #[cfg_attr(
+-            not(any(target_os = "linux", target_os = "macos")),
++            not(any(target_os = "linux", target_os = "macos", target_os = "android")),
+             expect(unused_variables)
+         )]
+         userspace_wireguard: bool,
+@@ -953,10 +962,10 @@ impl WireguardMonitor {
+                     RequiredRoute::new(allowed_ip, node_v6.clone())
+                 }
+             });
+-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
++        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android")))]
+         return iter;
+ 
+-        #[cfg(target_os = "linux")]
++        #[cfg(any(target_os = "linux", target_os = "android"))]
+         return iter
+             .map(|route| route.use_main_table(false))
+             .map(move |route| {
+@@ -969,7 +978,7 @@ impl WireguardMonitor {
+         })
+     }
+ 
+-    #[cfg(any(target_os = "linux", target_os = "macos"))]
++    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
+     fn apply_route_mtu_for_multihop(
+         route: RequiredRoute,
+         config: &Config,
+@@ -1036,7 +1045,7 @@ struct IngressConnection {
+     daita: Option<talpid_tunnel_config_client::DaitaSettings>,
+ }
+ 
+-#[cfg(not(target_os = "android"))]
++// standalone Android: use the non-Android code path
+ impl IngressConnection {
+     /// The address that the tunnel reaches the ingress relay at.
+     ///
+@@ -1217,7 +1226,7 @@ pub enum TunnelError {
+     SetupIpInterfaces(#[source] io::Error),
+ 
+     /// Failed to configure Wireguard sockets to bypass the tunnel.
+-    #[cfg(target_os = "android")]
++    #[cfg(any())]
+     #[error("Failed to configure Wireguard sockets to bypass the tunnel")]
+     BypassError(#[source] tun_provider::Error),
+ 
+diff --git a/talpid-wireguard/src/mtu_detection.rs b/talpid-wireguard/src/mtu_detection.rs
+index 5fe4b30..6a12fd2 100644
+--- a/talpid-wireguard/src/mtu_detection.rs
++++ b/talpid-wireguard/src/mtu_detection.rs
+@@ -8,6 +8,8 @@ use tokio_stream::StreamExt;
+ #[derive(thiserror::Error, Debug)]
+ pub enum Error {
+     /// Failed to set MTU on the active tunnel
++    // LOCAL: never constructed on standalone Android, where MTU detection is skipped.
++    #[cfg_attr(target_os = "android", expect(dead_code))]
+     #[error("Failed to set MTU on the active tunnel")]
+     SetMtu(#[source] io::Error),
+ 
+@@ -41,6 +43,7 @@ const MTU_STEP_SIZE: u16 = 20;
+ ///
+ /// Note: This does not take fragmentation into account, so it should only be used as an extra
+ /// safety measure after the normal MTU calculation using header sizes and safety margins.
++#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), expect(unused_variables))]
+ pub async fn automatic_mtu_correction(
+     gateway: std::net::Ipv4Addr,
+     iface_name: String,
+diff --git a/talpid-wireguard/src/obfuscation.rs b/talpid-wireguard/src/obfuscation.rs
+index 2829b1a..26687fc 100644
+--- a/talpid-wireguard/src/obfuscation.rs
++++ b/talpid-wireguard/src/obfuscation.rs
+@@ -12,8 +12,8 @@ use std::{
+ };
+ use talpid_net::bypass::{BypassToken, SocketBypass};
+ use talpid_tunnel::SelectedObfuscation;
+-#[cfg(target_os = "android")]
+-use talpid_tunnel::tun_provider::TunProvider;
++// standalone Android: the VpnService socket-bypass path is disabled; these types are now
++// needed on every platform.
+ use talpid_types::net::{
+     obfuscation::{ObfuscatorConfig, Obfuscators},
+     wireguard::PublicKey,
+@@ -257,31 +257,26 @@ pub fn commit_to(selected: Selected) -> (Option<RunningObfuscation>, SelectedObf
+ /// Create the [`SocketBypass`] used to exclude the GotaTun inline obfuscation transport's
+ /// sockets from tunnel traffic.
+ pub fn create_socket_bypass(
+-    #[cfg(target_os = "linux")] config: &crate::config::Config,
+-    #[cfg(target_os = "android")] tun_provider: Arc<std::sync::Mutex<TunProvider>>,
++    #[cfg(any(target_os = "linux", target_os = "android"))] config: &crate::config::Config,
+ ) -> Arc<dyn SocketBypass> {
+     Arc::new(ObfuscatorSocketBypass {
+-        #[cfg(target_os = "linux")]
++        #[cfg(any(target_os = "linux", target_os = "android"))]
+         fwmark: config.fwmark.unwrap_or_else(|| {
+             log::error!("'fwmark' not set");
+             0
+         }),
+ 
+-        #[cfg(target_os = "android")]
+-        tun_provider,
+     })
+ }
+ 
+ pub struct ObfuscatorSocketBypass {
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "android"))]
+     pub fwmark: u32,
+ 
+-    #[cfg(target_os = "android")]
+-    pub tun_provider: Arc<std::sync::Mutex<TunProvider>>,
+ }
+ 
+ impl SocketBypass for ObfuscatorSocketBypass {
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "android"))]
+     fn bypass_socket(
+         &self,
+         socket: socket2::SockRef<'_>,
+@@ -299,21 +294,6 @@ impl SocketBypass for ObfuscatorSocketBypass {
+         Ok(())
+     }
+ 
+-    #[cfg(target_os = "android")]
+-    fn bypass_socket(
+-        &self,
+-        socket: socket2::SockRef<'_>,
+-        _token: &BypassToken,
+-    ) -> std::io::Result<()> {
+-        use std::os::unix::io::AsRawFd;
+-
+-        self.tun_provider
+-            .lock()
+-            .unwrap()
+-            .bypass(&socket.as_raw_fd())
+-            .map_err(std::io::Error::other)
+-    }
+-
+     fn revoke_bypass(
+         &self,
+         _socket: socket2::SockRef<'_>,
