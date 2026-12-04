@@ -11,6 +11,7 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/emptypb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
@@ -228,30 +229,42 @@ func rpcDisconnect() error {
 	})
 }
 
-func rpcSetRelay(l Loc) error {
-	g := &mvpb.GeographicLocationConstraint{Country: l.Country}
-	if l.City != "" {
-		g.City = &l.City
-	}
-	if l.Hostname != "" {
-		g.Hostname = &l.Hostname
-	}
-	rs := &mvpb.RelaySettings{Endpoint: &mvpb.RelaySettings_Normal{Normal: &mvpb.NormalRelaySettings{
-		Location: &mvpb.LocationConstraint{Type: &mvpb.LocationConstraint_Location{Location: g}},
-	}}}
+// setRelay sets the exit location. The daemon requires a complete NormalRelaySettings
+// (wireguard_constraints must be present), so the current constraints are kept and only
+// the location is replaced.
+func setRelay(l Loc) error {
 	return rpcSimple(func(ctx context.Context, c mvpb.ManagementServiceClient) error {
-		_, e := c.SetRelaySettings(ctx, rs)
-		return e
+		cur, err := c.GetSettings(ctx, &emptypb.Empty{})
+		if err != nil {
+			return err
+		}
+		n := cur.GetRelaySettings().GetNormal()
+		if n == nil {
+			n = &mvpb.NormalRelaySettings{}
+		} else {
+			n = proto.Clone(n).(*mvpb.NormalRelaySettings)
+		}
+		if n.WireguardConstraints == nil {
+			n.WireguardConstraints = &mvpb.WireguardConstraints{}
+		}
+		n.Location = nil
+		if l.Country != "" {
+			g := &mvpb.GeographicLocationConstraint{Country: l.Country}
+			if l.City != "" {
+				g.City = &l.City
+			}
+			if l.Hostname != "" {
+				g.Hostname = &l.Hostname
+			}
+			n.Location = &mvpb.LocationConstraint{Type: &mvpb.LocationConstraint_Location{Location: g}}
+		}
+		_, err = c.SetRelaySettings(ctx, &mvpb.RelaySettings{Endpoint: &mvpb.RelaySettings_Normal{Normal: n}})
+		return err
 	})
 }
 
-func rpcSetRelayAny() error {
-	rs := &mvpb.RelaySettings{Endpoint: &mvpb.RelaySettings_Normal{Normal: &mvpb.NormalRelaySettings{}}}
-	return rpcSimple(func(ctx context.Context, c mvpb.ManagementServiceClient) error {
-		_, e := c.SetRelaySettings(ctx, rs)
-		return e
-	})
-}
+func rpcSetRelay(l Loc) error { return setRelay(l) }
+func rpcSetRelayAny() error   { return setRelay(Loc{}) }
 
 func rpcSetAutoConnect(on bool) error {
 	return rpcSimple(func(ctx context.Context, c mvpb.ManagementServiceClient) error {

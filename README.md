@@ -25,6 +25,22 @@ the hotspot a kill-switched VPN — with a phone-friendly web panel to control i
 | `shim/` | `libkkshim.so` — KitKat libc compatibility (missing symbols, entropy stall). Loaded via `LD_PRELOAD`. |
 | `tools/` | Build, deploy, root-trigger and boot-image scripts. |
 
+## Screenshots
+
+Taken from a phone-sized viewport against the live router. IPs and the account number are masked.
+
+| | | |
+|---|---|---|
+| ![Home — connected](docs/screenshots/home.png) | ![Location](docs/screenshots/location.png) | ![Cities](docs/screenshots/cities.png) |
+| Home: power button, exit location, server in use | Country list (tap to drill down) | Cities in a country, with server counts |
+
+| | |
+|---|---|
+| ![Settings](docs/screenshots/advanced.png) | ![Account](docs/screenshots/account.png) |
+| Lockdown, auto-connect, DAITA, quantum resistance, multihop, obfuscation, MTU, IPv6 | Account login/logout, panel password |
+
+![Sign in](docs/screenshots/login.png)
+
 ## Features
 
 - Official Mullvad client: account login, full relay list, automatic server selection

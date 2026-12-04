@@ -27,12 +27,12 @@
     var t = $('toast'); t.textContent = msg; t.hidden = false;
     clearTimeout(toastT); toastT = setTimeout(function () { t.hidden = true; }, 2600);
   }
-  // flag emoji are missing in many browsers (Windows, old WebViews): use flag images,
-  // falling back to a country-code badge when the image cannot load
+  // flags are bundled in flags/<cc>.svg (emoji flags are missing in many browsers);
+  // if an image cannot load, a country-code badge is shown instead
   function flag(cc) {
     if (!cc || cc.length !== 2) return '<span class="flag"><span class="gl">🌍</span></span>';
     var c = cc.toUpperCase();
-    return '<span class="flag"><img src="https://flagcdn.com/w40/' + cc + '.png" alt="" loading="lazy" ' +
+    return '<span class="flag"><img src="flags/' + cc + '.svg" alt="" ' +
       'onload="this.parentNode.classList.add(\'has\')" onerror="this.remove()"><b>' + c + '</b></span>';
   }
   function countryName(cc) {
@@ -74,8 +74,8 @@
   function render(s) {
     st = s;
     var p = $('power'), t = TEXT[s.state] || TEXT.unknown;
-    p.className = 'power ' + (s.state === 'connected' ? 'on' : s.lockdown && s.state !== 'connected' ? 'blocked' : t[1]);
-    var e = $('state'); e.textContent = s.lockdown && s.state !== 'connected' ? 'Blocked' : t[0]; e.className = 'state ' + (s.lockdown ? 'bad' : t[1]);
+    p.className = 'power ' + (s.state === 'connected' ? 'on' : (s.lockdown && s.state !== 'connected') ? 'blocked' : t[1]);
+    var e = $('state'); e.textContent = s.lockdown && s.state !== 'connected' ? 'Blocked' : t[0]; e.className = 'state ' + ((s.lockdown && s.state !== 'connected') ? 'bad' : t[1]);
 
     var sub = '';
     if (s.state === 'connected') sub = (s.exit && (s.exit.city ? s.exit.city + ', ' : '') + countryName(s.exit.country)) || 'Via Mullvad';
@@ -91,7 +91,7 @@
     $('endpoint').textContent = s.state === 'connected' ? (srv ? srv + ' · ' : '') + (s.endpoint || '') : (s.endpoint || '—');
 
     $('lockdown').checked = s.lockdown;
-    $('autoconnect').checked = s.autoConnect;
+    $('autoconnect').checked = s.autoconnect;
     $('clients').checked = s.clients;
     $('acctNum').textContent = s.loggedIn ? s.account : 'Not logged in';
     $('acctExp').textContent = s.loggedIn ? (s.expiry ? 'Paid until ' + s.expiry : '') : 'Enter your Mullvad account number';
@@ -142,7 +142,6 @@
         }
         var sel = currentIs({ country: co.code });
         add(item(flag(co.code), co.name, co.cities.length + (co.cities.length === 1 ? ' city' : ' cities'), sel, function () {
-          if (sel) { pick({ country: co.code }); return; }
           if (co.cities.length === 1) { pick({ country: co.code, city: co.cities[0].code }); return; }
           stack.push({ type: 'cities', co: co }); renderList();
         }));

@@ -53,11 +53,11 @@ button.card:hover{background:var(--bg3)}
 .item{display:flex;align-items:center;gap:12px;width:100%;background:var(--bg2);border:1px solid var(--line);border-radius:14px;padding:12px 14px;text-align:left;color:var(--fg)}
 .item:hover{background:var(--bg3)}
 .item .ic{width:34px;height:26px;flex:none;display:grid;place-items:center}
-.item .flag{display:grid;place-items:center;width:100%;height:100%}
-.item .flag img{width:30px;height:22px;object-fit:cover;border-radius:3px;box-shadow:0 0 0 1px var(--line);display:none}
-.item .flag.has img{display:block}
-.item .flag.has b{display:none}
-.item .flag b{font-size:11px;font-weight:700;letter-spacing:.04em;background:var(--bg3);border-radius:6px;padding:3px 5px;color:var(--fg)}
+[hidden]{display:none!important}
+.item .flag{position:relative;display:grid;place-items:center;width:100%;height:100%}
+.item .flag img{position:relative;z-index:1;width:32px;height:24px;object-fit:cover;border-radius:3px;box-shadow:0 0 0 1px var(--line)}
+.item .flag b{position:absolute;font-size:11px;font-weight:700;letter-spacing:.04em;background:var(--bg3);border-radius:6px;padding:3px 5px;color:var(--fg)}
+.item .flag.has b{visibility:hidden}
 .item .gl{font-size:22px}
 .item .t{flex:1;min-width:0}
 .item .t b{display:block;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
