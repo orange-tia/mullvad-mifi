@@ -171,7 +171,7 @@
     action('relay', loc).then(function (ok) {
       busy = false;
       if (ok) {
-        if (st && st.state === 'connected') action('reconnect'); else toast('Location updated');
+        if (st && st.state === 'connected') action('reconnect', {}); else toast('Location updated');
         show('home');
       }
     });
@@ -190,7 +190,7 @@
     if (busy || !st) return;
     busy = true;
     var was = st.state === 'connected';
-    (was ? action('disconnect') : action('connect')).then(function (ok) {
+    (was ? action('disconnect', {}) : action('connect', {})).then(function (ok) {
       busy = false;
       if (ok && !was && st && !st.loggedIn) { toast('Log in to your Mullvad account first'); show('settings'); }
     });

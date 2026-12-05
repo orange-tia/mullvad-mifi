@@ -113,9 +113,8 @@ func apiLogout(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]bool{"ok": true})
 }
 
-// POST /api/chpass {curpass,user,newpass}
-func apiChpass(w http.ResponseWriter, r *http.Request) {
-	in := body(r)
+// POST /api/chpass {curpass,user,newpass} — in is the already-parsed body
+func apiChpass(w http.ResponseWriter, in map[string]string) {
 	_, p := creds()
 	if in["curpass"] != p {
 		writeJSON(w, 403, map[string]string{"error": "Current password is wrong"})
@@ -216,6 +215,8 @@ func apiHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, 200, o)
+	case "/api/chpass": // change panel user/password (writes its own response)
+		apiChpass(w, in)
 	case "/api/clients": // route WiFi clients through the tunnel
 		flagSet(clientsF, in["on"] == "true" || in["on"] == "1" || in["on"] == "on")
 		syncRouting()
